@@ -6,13 +6,15 @@
 #include <unistd.h>
 #include <errno.h>
 #include "connect.h"
+#include <pthread.h>
+
 int creaConex(char* ip, char* puerto) {
     int err;
     struct addrinfo hints, *server_info;
 
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;          // IPv4
-    hints.ai_socktype = SOCK_STREAM;    // TCP
+    hints.ai_family = AF_INET;          
+    hints.ai_socktype = SOCK_STREAM;    
 
     err = getaddrinfo(ip, puerto, &hints, &server_info);
     if (err != 0) {
@@ -94,17 +96,17 @@ int inicServ(char* puerto) {
 }
 
 void handC(int fd_conexion, int32_t modulo) {
-    //int32_t handshake = 1;
+   
     int32_t result;
 
-    // Cliente envía handshake
+ 
     if (send(fd_conexion, &modulo, sizeof(int32_t), 0) != sizeof(int32_t)) {
         perror("send handshake");
         close(fd_conexion);
         return;
     }
 
-    // Cliente recibe respuesta del servidor
+    
     if (recv(fd_conexion, &result, sizeof(int32_t), MSG_WAITALL) != sizeof(int32_t)) {
         perror("recv handshake");
         close(fd_conexion);
@@ -129,13 +131,9 @@ void handS(int fd_escucha) {
             continue;
         }
 
-        //printf("¡Cliente conectado!\n");  
 
         int32_t handshake;
-        //int32_t resultOk = 0;
-        //int32_t resultError = -1;
-
-        // Servidor recibe handshake
+     
         if (recv(fd_conexion, &handshake, sizeof(int32_t), MSG_WAITALL) != sizeof(int32_t)) {
             perror("recv handshake");
             close(fd_conexion);
@@ -162,12 +160,7 @@ void handS(int fd_escucha) {
             break;
 
         }
-        // Servidor responde según el handshake
-        //if (handshake == 1) {
-        //    send(fd_conexion, &resultOk, sizeof(int32_t), 0);
-        //} else {
-        //    send(fd_conexion, &resultError, sizeof(int32_t), 0);
-        //}
+
         int32_t resultOK = 0;
         send(fd_conexion, &resultOK, sizeof(int32_t), 0);
         close(fd_conexion);
