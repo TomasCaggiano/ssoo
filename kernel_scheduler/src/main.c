@@ -8,7 +8,8 @@ int main(int argc, char* argv[]) {
     handC(fd_memory);
     int fd_escucha = inicServ("4445");
     handS(fd_escucha);
-    //close(fd_conexion); 
+    
+    //close(fd_escucha); 
    return 0;
 }
 
