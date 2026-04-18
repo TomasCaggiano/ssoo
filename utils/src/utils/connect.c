@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <errno.h>
-
+#include "connect.h"
 int creaConex(char* ip, char* puerto) {
     int err;
     struct addrinfo hints, *server_info;
@@ -93,12 +93,12 @@ int inicServ(char* puerto) {
     return fd_escucha;
 }
 
-void handC(int fd_conexion) {
-    int32_t handshake = 1;
+void handC(int fd_conexion, int32_t modulo) {
+    //int32_t handshake = 1;
     int32_t result;
 
     // Cliente envía handshake
-    if (send(fd_conexion, &handshake, sizeof(int32_t), 0) != sizeof(int32_t)) {
+    if (send(fd_conexion, &modulo, sizeof(int32_t), 0) != sizeof(int32_t)) {
         perror("send handshake");
         close(fd_conexion);
         return;
@@ -120,7 +120,7 @@ void handC(int fd_conexion) {
     close(fd_conexion);
 }
 
-void handS(int fd_escucha, char* ) {
+void handS(int fd_escucha) {
     printf("Servidor escuchando y esperando conexiones...\n"); 
     while (1) {
         int fd_conexion = accept(fd_escucha, NULL, NULL);
@@ -129,11 +129,11 @@ void handS(int fd_escucha, char* ) {
             continue;
         }
 
-        printf("¡Cliente conectado!\n");  
+        //printf("¡Cliente conectado!\n");  
 
         int32_t handshake;
-        int32_t resultOk = 0;
-        int32_t resultError = -1;
+        //int32_t resultOk = 0;
+        //int32_t resultError = -1;
 
         // Servidor recibe handshake
         if (recv(fd_conexion, &handshake, sizeof(int32_t), MSG_WAITALL) != sizeof(int32_t)) {
@@ -141,14 +141,35 @@ void handS(int fd_escucha, char* ) {
             close(fd_conexion);
             continue;
         }
+        switch(handshake){
+            case MODULO_KERNELSCHEDULER:
+            printf("se conecto el kernel scheduler \n");
+            break;
+            case MODULO_CPU:
+            printf("se conecto el CPU \n");
+            break;
+            case MODULO_MEMORIASTICK:
+            printf("se conecto el MEMORIA STICK \n");
+            break;
+            case MODULO_SWAP:
+            printf("se conecto el SWAP \n");
+            break;
+            case MODULO_IO:
+            printf("se conecto el IO \n");
+            break;
+            default:
+            printf("modulo desconocido \n");
+            break;
 
-        // Servidor responde según el handshake
-        if (handshake == 1) {
-            send(fd_conexion, &resultOk, sizeof(int32_t), 0);
-        } else {
-            send(fd_conexion, &resultError, sizeof(int32_t), 0);
         }
-
+        // Servidor responde según el handshake
+        //if (handshake == 1) {
+        //    send(fd_conexion, &resultOk, sizeof(int32_t), 0);
+        //} else {
+        //    send(fd_conexion, &resultError, sizeof(int32_t), 0);
+        //}
+        int32_t resultOK = 0;
+        send(fd_conexion, &resultOK, sizeof(int32_t), 0);
         close(fd_conexion);
     }
 }

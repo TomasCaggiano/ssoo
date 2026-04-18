@@ -5,7 +5,7 @@
 int main(int argc, char* argv[]) {
     saludar("kernel_scheduler");
     int fd_memory = creaConex("127.0.0.1", "4444");
-    handC(fd_memory);
+    handC(fd_memory, MODULO_KERNELSCHEDULER);
     int fd_escucha = inicServ("4445");
     handS(fd_escucha);
     
