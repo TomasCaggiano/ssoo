@@ -3,10 +3,10 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <stdint.h>
-#include <unistd.h>
-#include <errno.h>
+
 #include "connect.h"
 #include <pthread.h>
+#include <stdlib.h>
 
 int creaConex(char* ip, char* puerto) {
     int err;
@@ -122,47 +122,95 @@ void handC(int fd_conexion, int32_t modulo) {
     close(fd_conexion);
 }
 
-void handS(int fd_escucha) {
-    printf("Servidor escuchando y esperando conexiones...\n"); 
-    while (1) {
-        int fd_conexion = accept(fd_escucha, NULL, NULL);
-        if (fd_conexion == -1) {
-            perror("accept");
-            continue;
-        }
+void* atender_cliente(void* arg) {
+    // 1. Recuperar el file descriptor
+    int fd_conexion = *(int*) arg;
 
+    // 2. Liberar memoria (muy importante)
+    free(arg);
 
-        int32_t handshake;
-     
-        if (recv(fd_conexion, &handshake, sizeof(int32_t), MSG_WAITALL) != sizeof(int32_t)) {
-            perror("recv handshake");
-            close(fd_conexion);
-            continue;
-        }
-        switch(handshake){
-            case MODULO_KERNELSCHEDULER:
-            printf("se conecto el kernel scheduler \n");
-            break;
-            case MODULO_CPU:
-            printf("se conecto el CPU \n");
-            break;
-            case MODULO_MEMORIASTICK:
-            printf("se conecto el MEMORIA STICK \n");
-            break;
-            case MODULO_SWAP:
-            printf("se conecto el SWAP \n");
-            break;
-            case MODULO_IO:
-            printf("se conecto el IO \n");
-            break;
-            default:
-            printf("modulo desconocido \n");
-            break;
+    int32_t handshake;
 
-        }
-
-        int32_t resultOK = 0;
-        send(fd_conexion, &resultOK, sizeof(int32_t), 0);
+    // 3. Recibir handshake
+    if (recv(fd_conexion, &handshake, sizeof(int32_t), MSG_WAITALL) != sizeof(int32_t)) {
+        perror("recv handshake");
         close(fd_conexion);
+        return NULL;
+    }
+
+    // 4. Procesar el tipo de módulo
+    switch(handshake){
+        case MODULO_KERNELSCHEDULER:
+            printf("Se conecto el Kernel Scheduler\n");
+            break;
+
+        case MODULO_CPU:
+            printf("Se conecto el CPU\n");
+            break;
+
+        case MODULO_MEMORIASTICK:
+            printf("Se conecto Memoria Stick\n");
+            break;
+
+        case MODULO_SWAP:
+            printf("Se conecto Swap\n");
+            break;
+
+        case MODULO_IO:
+            printf("Se conecto IO\n");
+            break;
+
+        default:
+            printf("Modulo desconocido (%d)\n", handshake);
+            break;
+    }
+
+    int32_t resultOK = 0;
+
+    if (send(fd_conexion, &resultOK, sizeof(int32_t), 0) != sizeof(int32_t)) {
+        perror("send handshake");
+        close(fd_conexion);
+        return NULL;
+    }
+
+    // 6. Cerrar conexión
+    close(fd_conexion);
+
+    return NULL;
+}
+
+void handS(int fd_escucha) {
+    printf("Servidor escuchando y esperando conexiones...\n");
+
+    while (1) {
+        pthread_t thread;
+
+        // 1. Reservar memoria para el socket del cliente
+        int *fd_conexion_ptr = malloc(sizeof(int));
+        if (fd_conexion_ptr == NULL) {
+            perror("malloc");
+            continue;
+        }
+
+        // 2. Aceptar conexión
+        *fd_conexion_ptr = accept(fd_escucha, NULL, NULL);
+        if (*fd_conexion_ptr == -1) {
+            perror("accept");
+            free(fd_conexion_ptr);
+            continue;
+        }
+
+        printf("Nueva conexión aceptada (fd=%d)\n", *fd_conexion_ptr);
+
+        // 3. Crear thread para atender cliente
+        if (pthread_create(&thread, NULL, atender_cliente, fd_conexion_ptr) != 0) {
+            perror("pthread_create");
+            close(*fd_conexion_ptr);
+            free(fd_conexion_ptr);
+            continue;
+        }
+
+        // 4. Desacoplar thread (no hace falta join)
+        pthread_detach(thread);
     }
 }
