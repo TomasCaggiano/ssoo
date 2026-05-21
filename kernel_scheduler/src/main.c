@@ -186,18 +186,29 @@ t_pcb* crear_pcb(int pid) {
     t_pcb* pcb = malloc(sizeof(t_pcb));
 
     if(pcb == NULL) {
-
         printf("ERROR MALLOC\n");
         return NULL;
     }
 
     pcb->pid = pid;
-
     pcb->estado = NEW;
-
     pcb->quantum = QUANTUM;
 
     printf("PCB %d creado\n", pid);
+
+    // Avisamos a Kernel Memory que se creo un proceso nuevo
+    // mandamos el codigo de operacion primero
+    int32_t operacion = OP_CREAR_PROCESO;
+    send(fd_memory, &operacion, sizeof(int32_t), 0);
+
+    // Mandamos el PID
+    uint32_t pid_uint = (uint32_t) pid;
+    send(fd_memory, &pid_uint, sizeof(uint32_t), 0);
+
+    // Mandamos el path del archivo hardcodeado por ahora
+    char path[256];
+    snprintf(path, 256, "proceso%d.psc", pid);
+    send(fd_memory, path, 256, 0);
 
     return pcb;
 }
