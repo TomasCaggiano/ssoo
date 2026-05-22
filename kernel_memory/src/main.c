@@ -1,10 +1,249 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <commons/collections/list.h>
+
+#define MAX_LINE     128
+#define MAX_PROCESOS 64
+t_list* tabla_procesos;
+
+// Guardamos el PID y el path del archivo 
+// Creamos el struct con el PID y el path
+typedef struct {
+    uint32_t pid; // Numero que identifica a cada proceso
+    char* path; // Direccion de donde esta el archivo en disco 
+} t_entrada_tabla;
+
+
+void tabla_agregar(uint32_t pid, char* path) {
+    t_entrada_tabla* entrada = malloc(sizeof(t_entrada_tabla));
+    entrada->pid = pid;
+    entrada->path = strdup(path);
+    list_add(tabla_procesos, entrada);
+}
+
+static uint32_t pid_buscado;
+
+bool mismo_pid(void* elemento) {
+    t_entrada_tabla* entrada = (t_entrada_tabla*) elemento;
+    return entrada->pid == pid_buscado;
+}
+
+char* tabla_buscar(uint32_t pid) {
+    pid_buscado = pid;
+    t_entrada_tabla* entrada = list_find(tabla_procesos, mismo_pid);
+    if (entrada == NULL) return NULL;
+    return entrada->path;
+}
+
+/* 
+Dado el path de un archivo de instrucciones y un numero de linea (PC),
+lee el archivo linea por linea hasta llegar a la linea que corresponde
+al PC (Program Counter) y la guarda en el buffer. Si el PC esta fuera de rango devuelve "EXIT" 
+*/
+
+int obtener_instruccion(const char* path, uint32_t pc, char* buffer) {
+    FILE* archivo = fopen(path, "r");
+    if (archivo == NULL) {
+        printf("Error abriendo archivo: %s\n", path);
+        return -1;
+    }
+
+    char linea[MAX_LINE];
+    uint32_t linea_actual = 0;
+
+    while (fgets(linea, MAX_LINE, archivo)) {
+        linea[strcspn(linea, "\n")] = '\0'; // strcspn es una función de C que busca la primera 
+        //ocurrencia de un caracter dentro de un string y te devuelve la posición donde lo encontró
+        if (linea_actual == pc) {
+            strncpy(buffer, linea, MAX_LINE);
+            fclose(archivo);
+            return 0;
+        }
+        linea_actual++;
+    }
+
+    fclose(archivo);
+    // Si el PC está fuera de rango devolvemos EXIT
+    strncpy(buffer, "EXIT", MAX_LINE);
+    return 0;
+}
+
+// El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
+
+/* Esta funcion se ejecuta en un hilo separado por cada cliente que se conecta.
+Puede atender tanto a la CPU como al Scheduler.
+Primero hace el handshake para saber que modulo se conecto,
+y despues entra en un loop recibiendo mensajes y respondiendo segun el tipo.*/
+
+void* atender_cliente(void* arg) {
+
+    /* Recuperamos el file descriptor del cliente.
+    Lo casteamos de void* a int* y lo desreferenciamos para obtener el valor.
+    Liberamos la memoria porque fue reservada con malloc en el loop principal. */
+
+    int fd = *(int*)arg;
+    free(arg);
+
+    // Handshake: recibimos que modulo se conecto
+    // y le respondemos OK para confirmar la conexion.
+    int32_t tipo_modulo;
+    recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
+
+    if (tipo_modulo == MODULO_CPU) {
+        printf("## CPU Conectada - FD: %d\n", fd);
+    } else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
+        printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
+    }
+
+    // Respondemos OK para confirmar la conexion
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
+
+    // Loop principal: nos quedamos esperando mensajes del cliente.
+    // Cada mensaje empieza con un codigo de operacion que nos dice que tipo es.
+    while (1) {
+
+        // Recibimos el codigo de operacion.
+        // Si recv devuelve 0 o negativo el cliente se desconecto, salimos.
+        int32_t operacion;
+        int r = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
+        if (r <= 0) break;
+
+        switch (operacion) {
+
+            
+            /* La CPU pide una instruccion.
+            Recibe PID y PC, busca la instruccion en el archivo
+            y se la devuelve a la CPU.*/
+            
+            case OP_FETCH: {
+                uint32_t pid, pc;
+                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &pc, sizeof(uint32_t), MSG_WAITALL);
+
+                char* path = tabla_buscar(pid);
+
+                char respuesta[MAX_LINE];
+                memset(respuesta, 0, MAX_LINE);
+
+                if (path == NULL) {
+                    strncpy(respuesta, "EXIT", MAX_LINE);
+                } else {
+                    obtener_instruccion(path, pc, respuesta);
+                }
+
+                printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
+
+                send(fd, respuesta, MAX_LINE, 0);
+                break;
+            }
+
+            /* El Scheduler pregunta cuanto espacio libre hay.
+            Por ahora devolvemos un valor fijo (mock).
+            Cuando implementemos la memoria real esto cambia.*/
+            case OP_ESPACIO_LIBRE: {
+                uint32_t espacio_libre = 1024;
+                send(fd, &espacio_libre, sizeof(uint32_t), 0);
+
+                printf("## Espacio libre solicitado - Respondiendo: %u bytes\n", espacio_libre);
+                break;
+            }
+
+            // El Scheduler avisa que creo un proceso nuevo.
+            // Recibimos el PID y el path del archivo y los agregamos a la tabla.
+            case OP_CREAR_PROCESO: {
+                uint32_t pid;
+                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+                char path[256];
+                recv(fd, path, 256, MSG_WAITALL);
+
+                tabla_agregar(pid, path);
+
+                printf("## PID: %u - Proceso Creado\n", pid);
+                break;
+            }
+
+            // La CPU quiere leer datos de memoria.
+            // Por ahora solo respondemos OK sin implementar la lectura real.
+            case OP_LEER_MEMORIA: {
+                uint32_t pid, direccion, tamanio;
+                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &direccion, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
+
+                int32_t ok = 0;
+                send(fd, &ok, sizeof(int32_t), 0);
+
+                printf("## PID: %u - Lectura - Dir. Logica: %u - Tamaño: %u\n", pid, direccion, tamanio);
+                break;
+            }
+
+            // La CPU quiere escribir datos en memoria.
+            // Por ahora solo respondemos OK sin implementar la escritura real.
+            case OP_ESCRIBIR_MEMORIA: {
+                uint32_t pid, direccion, tamanio;
+                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &direccion, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
+
+                int32_t ok = 0;
+                send(fd, &ok, sizeof(int32_t), 0);
+
+                printf("## PID: %u - Escritura - Dir. Logica: %u - Tamaño: %u\n", pid, direccion, tamanio);
+                break;
+            }
+        }
+    }
+
+    // Cuando el cliente se desconecta cerramos el socket
+    close(fd);
+    return NULL;
+}
 
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
+
+    // Creamos la lista de procesos
+    tabla_procesos = list_create();
+
+    // Hardcodeamos los procesos por ahora
+    // Cuando el Scheduler mande la creacion de proceso, esto se reemplaza
+    tabla_agregar(0, "proceso0.psc");
+    tabla_agregar(1, "proceso1.psc");
+    tabla_agregar(2, "proceso2.psc");
+
+    // Iniciamos el servidor en el puerto 4444
     int fd_escucha = inicServ("4444");
-    handS(fd_escucha);
-   return 0;
+    if (fd_escucha == -1) {
+        printf("Error iniciando servidor\n");
+        return 1;
+    }
+
+    // Loop principal: acepta conexiones y crea un hilo por cada una
+    while (1) {
+        int* fd_cliente = malloc(sizeof(int));
+        *fd_cliente = accept(fd_escucha, NULL, NULL);
+
+        if (*fd_cliente == -1) {
+            perror("accept");
+            free(fd_cliente);
+            continue;
+        }
+
+        pthread_t hilo;
+        pthread_create(&hilo, NULL, atender_cliente, fd_cliente);
+        pthread_detach(hilo);
+    }
+
+    return 0;
 }
+
 

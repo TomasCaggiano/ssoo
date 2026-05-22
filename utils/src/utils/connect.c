@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <stdint.h>
-
+#include <unistd.h>
 #include "connect.h"
 #include <pthread.h>
 #include <stdlib.h>

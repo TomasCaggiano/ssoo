@@ -9,6 +9,16 @@ typedef enum {
     MODULO_SWAP,
     MODULO_IO
 }t_modulo;
+
+typedef enum {
+    OP_FETCH = 1,
+    OP_ESPACIO_LIBRE = 2,  
+    OP_CREAR_PROCESO = 3,  
+    OP_LEER_MEMORIA = 4,
+    OP_ESCRIBIR_MEMORIA = 5,
+} t_operacion;
+
+
 int creaConex(char* ip, char* puerto);
 int inicServ(char* puerto);
 void handC(int fd_conexion, int32_t modulo);

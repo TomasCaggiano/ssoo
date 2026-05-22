@@ -67,14 +67,16 @@ uint32_t* get_registro(t_cpu* cpu, char* nombre) {
 
 char* fetch(int fd_memory, uint32_t pid, uint32_t pc) {
 
-    // Enviamos PID y PC
+    // Avisamos a Kernel Memory que este mensaje es un pedido de instruccion
+    int32_t operacion = OP_FETCH;
+    send(fd_memory, &operacion, sizeof(int32_t), 0);
+
+    // Mandamos el PID y el PC como antes
     send(fd_memory, &pid, sizeof(uint32_t), 0);
     send(fd_memory, &pc, sizeof(uint32_t), 0);
 
-    // Recibimos instrucción
     static char buffer[MAX_LINE];
     memset(buffer, 0, MAX_LINE);
-
     recv(fd_memory, buffer, MAX_LINE, MSG_WAITALL);
 
     return buffer;
