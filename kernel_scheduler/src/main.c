@@ -550,6 +550,12 @@ void signal_mutex(t_mutex_kernel* mutex) {
 int main(int argc, char* argv[]) {
 
     saludar("kernel_scheduler");
+    int fd_memory = creaConex("127.0.0.1", "4444");
+    handC(fd_memory, MODULO_KERNELSCHEDULER);
+    int fd_escucha = inicServ("4445");
+    handS(fd_escucha);
+    
+    
 
     // ======================
     // INIT
@@ -644,3 +650,4 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
+

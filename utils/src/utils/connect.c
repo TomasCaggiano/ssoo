@@ -119,7 +119,6 @@ void handC(int fd_conexion, int32_t modulo) {
         printf("Error en conexión\n");
     }
 
-    close(fd_conexion);
 }
 
 void* atender_cliente(void* arg) {
