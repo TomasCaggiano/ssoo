@@ -82,7 +82,7 @@ Puede atender tanto a la CPU como al Scheduler.
 Primero hace el handshake para saber que modulo se conecto,
 y despues entra en un loop recibiendo mensajes y respondiendo segun el tipo.*/
 
-void* atender_cliente(void* arg) {
+void* atender_cliente_memory(void* arg) {
 
     /* Recuperamos el file descriptor del cliente.
     Lo casteamos de void* a int* y lo desreferenciamos para obtener el valor.
@@ -239,7 +239,7 @@ int main(int argc, char* argv[]) {
         }
 
         pthread_t hilo;
-        pthread_create(&hilo, NULL, atender_cliente, fd_cliente);
+        pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente);
         pthread_detach(hilo);
     }
 
