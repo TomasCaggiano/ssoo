@@ -1,0 +1,37 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+void atender_stdin(int socket_kernel) {
+
+    int cantidad;
+
+    recv(socket_kernel, &cantidad, sizeof(int), 0);
+
+    char* buffer = malloc(cantidad);
+
+    char entrada[1024];
+
+    printf("Ingrese texto: ");
+    fgets(entrada, sizeof(entrada), stdin);
+
+    entrada[strcspn(entrada, "\n")] = '\0';
+
+    int longitud = strlen(entrada);
+
+    if(longitud >= cantidad) {
+
+        memcpy(buffer, entrada, cantidad);
+
+    } else {
+
+        memcpy(buffer, entrada, longitud);
+
+        memset(buffer + longitud, '\0', cantidad - longitud);
+    }
+
+    send(socket_kernel, buffer, cantidad, 0);
+
+    free(buffer);
+}
