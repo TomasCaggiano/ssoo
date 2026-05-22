@@ -9,7 +9,4 @@ int main(int argc, char* argv[]) {
     int fd_escucha = inicServ("4445");
     handS(fd_escucha);
     
-    //close(fd_escucha); 
-   return 0;
-}
-
+    
