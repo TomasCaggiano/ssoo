@@ -60,7 +60,6 @@ typedef struct {
     char* nombre;
 
     t_pcb* owner;
-
     t_queue* bloqueados;
 
 } t_mutex_kernel;
@@ -103,6 +102,7 @@ int algoritmo = RR;
 
 int fd_memory;
 int fd_escucha;
+int fd_cpu = -1;
 
 // ==========================
 // INIT
@@ -381,65 +381,20 @@ void* timer_quantum(void* arg) {
 
 void enviar_a_cpu(t_pcb* pcb) {
 
-    pcb->estado = EXEC;
-
+     pcb->estado = EXEC;
     printf("PID %d -> EXEC\n", pcb->pid);
 
-    // ======================
-    // RR
-    // ======================
+    // Mandamos el PID a la CPU por socket
+    uint32_t pid = (uint32_t) pcb->pid;
+    send(fd_cpu, &pid, sizeof(uint32_t), 0);
 
-    if(algoritmo == RR) {
+    // Esperamos que la CPU nos devuelva el PID cuando termine
+    uint32_t pid_terminado;
+    recv(fd_cpu, &pid_terminado, sizeof(uint32_t), MSG_WAITALL);
 
-        pthread_t hilo_quantum;
-
-        pthread_create(
-            &hilo_quantum,
-            NULL,
-            timer_quantum,
-            pcb
-        );
-
-        pthread_detach(hilo_quantum);
-    }
-
-    // ======================
-    // CPU FAKE
-    // ======================
-
-    sleep(2);
-
-    int resultado = rand() % 3;
-
-    switch(resultado) {
-
-        case 0:
-
-            pasar_a_exit(pcb);
-
-            sem_post(&sem_cpu_libre);
-
-            break;
-
-        case 1:
-
-            pasar_a_block(pcb);
-
-            sem_post(&sem_cpu_libre);
-
-            break;
-
-        case 2:
-
-            if(algoritmo == FIFO) {
-
-                pasar_a_exit(pcb);
-
-                sem_post(&sem_cpu_libre);
-            }
-
-            break;
-    }
+    printf("CPU termino PID %d\n", pid_terminado);
+    pasar_a_exit(pcb);
+    sem_post(&sem_cpu_libre);
 }
 
 // ==========================
@@ -543,6 +498,54 @@ void signal_mutex(t_mutex_kernel* mutex) {
     }
 }
 
+void* atender_cliente_scheduler(void* arg) {
+
+    int fd = *(int*)arg;
+    free(arg);
+
+    // Recibimos que modulo se conecto
+    int32_t tipo_modulo;
+    recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
+
+    // Respondemos OK
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
+
+    switch(tipo_modulo) {
+        case MODULO_CPU:
+            fd_cpu = fd;
+            printf("## CPU Conectada\n");
+            break;
+        case MODULO_IO:
+            printf("## IO Conectado\n");
+            break;
+        default:
+            printf("Modulo desconocido (%d)\n", tipo_modulo);
+            break;
+    }
+
+    return NULL;
+}
+
+// Loop que acepta conexiones de CPUs e IOs
+void* servidor_scheduler(void* arg) {
+    while (1) {
+        int* fd_cliente = malloc(sizeof(int));
+        *fd_cliente = accept(fd_escucha, NULL, NULL);
+
+        if (*fd_cliente == -1) {
+            perror("accept");
+            free(fd_cliente);
+            continue;
+        }
+
+        pthread_t hilo;
+        pthread_create(&hilo, NULL, atender_cliente_scheduler, fd_cliente);
+        pthread_detach(hilo);
+    }
+    return NULL;
+}
+
 // ==========================
 // MAIN
 // ==========================
@@ -550,12 +553,6 @@ void signal_mutex(t_mutex_kernel* mutex) {
 int main(int argc, char* argv[]) {
 
     saludar("kernel_scheduler");
-    int fd_memory = creaConex("127.0.0.1", "4444");
-    handC(fd_memory, MODULO_KERNELSCHEDULER);
-    int fd_escucha = inicServ("4445");
-    handS(fd_escucha);
-    
-    
 
     // ======================
     // INIT
@@ -595,6 +592,9 @@ int main(int argc, char* argv[]) {
     // ======================
 
     fd_escucha = inicServ("4445");
+    pthread_t hilo_server;
+    pthread_create(&hilo_server, NULL, servidor_scheduler, NULL);
+    pthread_detach(hilo_server);
 
     printf("Servidor listo\n");
 
