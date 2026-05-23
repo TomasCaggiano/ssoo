@@ -5,6 +5,10 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
 
+//#include "io.h"
+//#include "protocolo.h"
+
+
 tipo_io obtener_tipo(char* argumento) {
 
     if(strcmp(argumento, "STDIN") == 0)

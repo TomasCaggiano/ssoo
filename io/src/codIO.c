@@ -1,5 +1,10 @@
 #include "codIO.h"
 #include "protocolIO.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include "sleep_io.h"
 #include "stdin_io.h"
