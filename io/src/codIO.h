@@ -1,12 +1,12 @@
 #ifndef CODIO_H
 #define CODIO_H
 
-void iniciar_modulo_io(int fd_kernel, char* tipo_io);
+typedef enum {
+    IO_STDIN,
+    IO_STDOUT,
+    IO_SLEEP
+} tipo_io;
 
-void ejecutar_stdin(int fd_kernel);
-
-void ejecutar_stdout(int fd_kernel);
-
-void ejecutar_sleep(int fd_kernel);
+void iniciar_io(int socket_kernel, tipo_io tipo);
 
 #endif
