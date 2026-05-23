@@ -13,7 +13,7 @@
 #define FIFO 0
 #define RR 1
 
-#define QUANTUM 1500
+#define QUANTUM 3000
 
 // ==========================
 // ESTADOS
@@ -85,7 +85,9 @@ sem_t sem_cpu_libre;
 
 int fd_memory;
 int fd_escucha;
-int fd_io;
+int fd_io_stdin;
+int fd_io_stdout;
+int fd_io_sleep;
 
 // ==========================
 // CONFIG
@@ -283,15 +285,59 @@ void pedir_io_sleep(t_pcb* pcb, int tiempo_ms) {
 
     pthread_mutex_lock(&mutex_io_send);
 
-    send(fd_io, &codigo, sizeof(op_code), 0);
+    send(
+        fd_io_sleep,
+        &codigo,
+        sizeof(op_code),
+        0
+    );
 
-    send(fd_io, &pcb->pid, sizeof(int), 0);
+    send(
+        fd_io_sleep,
+        &pcb->pid,
+        sizeof(int),
+        0
+    );
 
-    send(fd_io, &tiempo_ms, sizeof(int), 0);
+    send(
+        fd_io_sleep,
+        &tiempo_ms,
+        sizeof(int),
+        0
+    );
+
+    int pid;
+    int ok;
+
+    recv(
+        fd_io_sleep,
+        &pid,
+        sizeof(int),
+        MSG_WAITALL
+    );
+
+    recv(
+        fd_io_sleep,
+        &ok,
+        sizeof(int),
+        MSG_WAITALL
+    );
 
     pthread_mutex_unlock(&mutex_io_send);
-}
 
+    t_pcb* desbloqueado =
+        sacar_de_block_por_pid(pid);
+
+    if(desbloqueado != NULL) {
+
+        printf(
+            "[IO SLEEP] PID %d desbloqueado\n",
+            desbloqueado->pid
+        );
+
+        pasar_a_ready(desbloqueado);
+    }
+}
 void pedir_io_stdout(t_pcb* pcb, char* texto) {
 
     op_code codigo = IO_STDOUT_OP;
@@ -300,36 +346,129 @@ void pedir_io_stdout(t_pcb* pcb, char* texto) {
 
     pthread_mutex_lock(&mutex_io_send);
 
-    send(fd_io, &codigo, sizeof(op_code), 0);
+    send(
+        fd_io_stdout,
+        &codigo,
+        sizeof(op_code),
+        0
+    );
 
-    send(fd_io, &pcb->pid, sizeof(int), 0);
+    send(
+        fd_io_stdout,
+        &pcb->pid,
+        sizeof(int),
+        0
+    );
 
-    send(fd_io, &size, sizeof(int), 0);
+    send(
+        fd_io_stdout,
+        &size,
+        sizeof(int),
+        0
+    );
 
-    send(fd_io, texto, size, 0);
+    send(
+        fd_io_stdout,
+        texto,
+        size,
+        0
+    );
+
+    int pid;
+    int ok;
+
+    recv(
+        fd_io_stdout,
+        &pid,
+        sizeof(int),
+        MSG_WAITALL
+    );
+
+    recv(
+        fd_io_stdout,
+        &ok,
+        sizeof(int),
+        MSG_WAITALL
+    );
 
     pthread_mutex_unlock(&mutex_io_send);
-}
 
+    t_pcb* desbloqueado =
+        sacar_de_block_por_pid(pid);
+
+    if(desbloqueado != NULL) {
+
+        printf(
+            "[IO STDOUT] PID %d desbloqueado\n",
+            desbloqueado->pid
+        );
+
+        pasar_a_ready(desbloqueado);
+    }
+}
 void pedir_io_stdin(t_pcb* pcb, int cantidad) {
 
     op_code codigo = IO_STDIN_OP;
 
     pthread_mutex_lock(&mutex_io_send);
 
-    send(fd_io, &codigo, sizeof(op_code), 0);
+    send(
+        fd_io_stdin,
+        &codigo,
+        sizeof(op_code),
+        0
+    );
 
-    send(fd_io, &pcb->pid, sizeof(int), 0);
+    send(
+        fd_io_stdin,
+        &pcb->pid,
+        sizeof(int),
+        0
+    );
 
-    send(fd_io, &cantidad, sizeof(int), 0);
+    send(
+        fd_io_stdin,
+        &cantidad,
+        sizeof(int),
+        0
+    );
+
+    int pid;
+    int ok;
+
+    recv(
+        fd_io_stdin,
+        &pid,
+        sizeof(int),
+        MSG_WAITALL
+    );
+
+    recv(
+        fd_io_stdin,
+        &ok,
+        sizeof(int),
+        MSG_WAITALL
+    );
 
     pthread_mutex_unlock(&mutex_io_send);
-}
 
+    t_pcb* desbloqueado =
+        sacar_de_block_por_pid(pid);
+
+    if(desbloqueado != NULL) {
+
+        printf(
+            "[IO STDIN] PID %d desbloqueado\n",
+            desbloqueado->pid
+        );
+
+        pasar_a_ready(desbloqueado);
+    }
+}
 // ==========================
 // IO RECV
 // ==========================
-
+/*
 void* atender_respuestas_io(void* arg) {
 
     while(1) {
@@ -366,29 +505,27 @@ void* atender_respuestas_io(void* arg) {
 
     return NULL;
 }
-
+*/
 // ==========================
 // ESPERAR IO
 // ==========================
 
 void esperar_io() {
 
-    printf("A ver las IO, papi...\n");
+    printf("Esperando IO STDIN...\n");
 
-    fd_io = accept(fd_escucha, NULL, NULL);
+    fd_io_stdin = accept(
+        fd_escucha,
+        NULL,
+        NULL
+    );
 
-    if(fd_io == -1) {
-
-        perror("accept");
-        exit(EXIT_FAILURE);
-    }
-
-    printf("Modulo IO conectado\n");
+    printf("STDIN conectado\n");
 
     int32_t handshake;
 
     recv(
-        fd_io,
+        fd_io_stdin,
         &handshake,
         sizeof(int32_t),
         MSG_WAITALL
@@ -396,7 +533,66 @@ void esperar_io() {
 
     int32_t ok = 0;
 
-    send(fd_io, &ok, sizeof(int32_t), 0);
+    send(
+        fd_io_stdin,
+        &ok,
+        sizeof(int32_t),
+        0
+    );
+
+    // =========================
+
+    printf("Esperando IO STDOUT...\n");
+
+    fd_io_stdout = accept(
+        fd_escucha,
+        NULL,
+        NULL
+    );
+
+    printf("STDOUT conectado\n");
+
+    recv(
+        fd_io_stdout,
+        &handshake,
+        sizeof(int32_t),
+        MSG_WAITALL
+    );
+
+    send(
+        fd_io_stdout,
+        &ok,
+        sizeof(int32_t),
+        0
+    );
+
+    // =========================
+
+    printf("Esperando IO SLEEP...\n");
+
+    fd_io_sleep = accept(
+        fd_escucha,
+        NULL,
+        NULL
+    );
+
+    printf("SLEEP conectado\n");
+
+    recv(
+        fd_io_sleep,
+        &handshake,
+        sizeof(int32_t),
+        MSG_WAITALL
+    );
+
+    send(
+        fd_io_sleep,
+        &ok,
+        sizeof(int32_t),
+        0
+    );
+
+    printf("Todos los IO conectados\n");
 }
 
 // ==========================
@@ -434,27 +630,27 @@ void* timer_quantum(void* arg) {
 
     t_pcb* pcb = (t_pcb*) arg;
 
-    sleep(QUANTUM);
+    usleep(QUANTUM * 1000);
 
-    if(pcb->estado == EXEC) {
+    if(pcb->estado != EXEC) {
 
-        printf(
-            "Quantum vencido PID %d\n",
-            pcb->pid
-        );
-
-        pasar_a_ready(pcb);
-
-        sem_post(&sem_cpu_libre);
+        return NULL;
     }
+
+    printf(
+        "Quantum vencido PID %d\n",
+        pcb->pid
+    );
+
+    pasar_a_ready(pcb);
+
+    sem_post(&sem_cpu_libre);
 
     return NULL;
 }
-
 // ==========================
 // CPU
 // ==========================
-
 void enviar_a_cpu(t_pcb* pcb) {
 
     pcb->estado = EXEC;
@@ -495,11 +691,13 @@ void enviar_a_cpu(t_pcb* pcb) {
 
         case 0:
 
-            pasar_a_exit(pcb);
+    pcb->estado = EXIT_STATE;
 
-            sem_post(&sem_cpu_libre);
+    pasar_a_exit(pcb);
 
-            break;
+    sem_post(&sem_cpu_libre);
+
+    break;
 
         // ==================
         // BLOCK + IO
@@ -507,60 +705,62 @@ void enviar_a_cpu(t_pcb* pcb) {
 
         case 1:
 
-            pasar_a_block(pcb);
+    pcb->estado = BLOCK;
 
-            sem_post(&sem_cpu_libre);
+    pasar_a_block(pcb);
 
-            {
-                int tipo_io = rand() % 3;
+    sem_post(&sem_cpu_libre);
 
-                switch(tipo_io) {
+    {
+        int tipo_io = rand() % 3;
 
-                    case 0:
+        switch(tipo_io) {
 
-                        printf(
-                            "[KERNEL] PID %d pide IO SLEEP\n",
-                            pcb->pid
-                        );
+            case 0:
 
-                        pedir_io_sleep(
-                            pcb,
-                            3000
-                        );
+                printf(
+                    "[KERNEL] PID %d pide IO SLEEP\n",
+                    pcb->pid
+                );
 
-                        break;
+                pedir_io_sleep(
+                    pcb,
+                    3000
+                );
 
-                    case 1:
+                break;
 
-                        printf(
-                            "[KERNEL] PID %d pide IO STDOUT\n",
-                            pcb->pid
-                        );
+            case 1:
 
-                        pedir_io_stdout(
-                            pcb,
-                            "Hola desde Scheduler"
-                        );
+                printf(
+                    "[KERNEL] PID %d pide IO STDOUT\n",
+                    pcb->pid
+                );
 
-                        break;
+                pedir_io_stdout(
+                    pcb,
+                    "Hola desde Scheduler"
+                );
 
-                    case 2:
+                break;
 
-                        printf(
-                            "[KERNEL] PID %d pide IO STDIN\n",
-                            pcb->pid
-                        );
+            case 2:
 
-                        pedir_io_stdin(
-                            pcb,
-                            20
-                        );
+                printf(
+                    "[KERNEL] PID %d pide IO STDIN\n",
+                    pcb->pid
+                );
 
-                        break;
-                }
-            }
+                pedir_io_stdin(
+                    pcb,
+                    20
+                );
 
-            break;
+                break;
+        }
+    }
+
+    break;
 
         // ==================
         // FIFO
@@ -568,14 +768,24 @@ void enviar_a_cpu(t_pcb* pcb) {
 
         case 2:
 
-            if(algoritmo == FIFO) {
+    if(algoritmo == FIFO) {
 
-                pasar_a_exit(pcb);
+        pcb->estado = EXIT_STATE;
 
-                sem_post(&sem_cpu_libre);
-            }
+        pasar_a_exit(pcb);
 
-            break;
+        sem_post(&sem_cpu_libre);
+
+    } else {
+
+        pcb->estado = READY;
+
+        pasar_a_ready(pcb);
+
+        sem_post(&sem_cpu_libre);
+    }
+
+    break;
     }
 }
 
@@ -654,7 +864,7 @@ int main(int argc, char* argv[]) {
     // ======================
     // HILO RECV IO
     // ======================
-
+/*
     pthread_t hilo_io_recv;
 
     pthread_create(
@@ -665,7 +875,7 @@ int main(int argc, char* argv[]) {
     );
 
     pthread_detach(hilo_io_recv);
-
+*/
     // ======================
     // PLANIFICADORES
     // ======================

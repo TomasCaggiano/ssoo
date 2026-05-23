@@ -5,16 +5,37 @@
 
 void atender_stdin(int socket_kernel) {
 
+    int pid;
     int cantidad;
 
-    recv(socket_kernel, &cantidad, sizeof(int), 0);
+    recv(
+        socket_kernel,
+        &pid,
+        sizeof(int),
+        MSG_WAITALL
+    );
+
+    recv(
+        socket_kernel,
+        &cantidad,
+        sizeof(int),
+        MSG_WAITALL
+    );
 
     char* buffer = malloc(cantidad);
 
     char entrada[1024];
 
-    printf("Ingrese texto: ");
-    fgets(entrada, sizeof(entrada), stdin);
+    printf(
+        "[STDIN] PID %d - Ingrese texto: ",
+        pid
+    );
+
+    fgets(
+        entrada,
+        sizeof(entrada),
+        stdin
+    );
 
     entrada[strcspn(entrada, "\n")] = '\0';
 
@@ -22,16 +43,42 @@ void atender_stdin(int socket_kernel) {
 
     if(longitud >= cantidad) {
 
-        memcpy(buffer, entrada, cantidad);
+        memcpy(
+            buffer,
+            entrada,
+            cantidad
+        );
 
     } else {
 
-        memcpy(buffer, entrada, longitud);
+        memcpy(
+            buffer,
+            entrada,
+            longitud
+        );
 
-        memset(buffer + longitud, '\0', cantidad - longitud);
+        memset(
+            buffer + longitud,
+            '\0',
+            cantidad - longitud
+        );
     }
 
-    send(socket_kernel, buffer, cantidad, 0);
+    int ok = 1;
+
+    send(
+        socket_kernel,
+        &pid,
+        sizeof(int),
+        0
+    );
+
+    send(
+        socket_kernel,
+        &ok,
+        sizeof(int),
+        0
+    );
 
     free(buffer);
 }

@@ -26,14 +26,14 @@ tipo_io obtener_tipo(char* argumento) {
 
 int main(int argc, char* argv[]) {
 
-    if(argc < 2) {
+    if(argc < 3) {
         printf("Uso: ./io [STDIN|STDOUT|SLEEP]\n");
         return EXIT_FAILURE;
     }
 
     saludar("io");
 
-    tipo_io tipo = obtener_tipo(argv[1]);
+    tipo_io tipo = obtener_tipo(argv[2]);
 
     int fd_conexion = creaConex("127.0.0.1","4445");
 
