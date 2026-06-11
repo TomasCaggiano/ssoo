@@ -9,38 +9,33 @@
 #include <stdbool.h>
 #include <commons/collections/list.h>
 
-#define MAX_LINE     128
-#define MAX_PROCESOS 64
-t_list* tabla_procesos;
+#define MAX_LINE  128
 
-// Guardamos el PID y el path del archivo 
-// Creamos el struct con el PID y el path
+// CheckPoint 3 
 typedef struct {
-    uint32_t pid; // Numero que identifica a cada proceso
-    char* path; // Direccion de donde esta el archivo en disco 
-} t_entrada_tabla;
+    uint32_t id;
+    uint32_t base;
+    uint32_t limite;
+} t_segmento;
 
+typedef struct {
+    uint32_t pid;
 
-void tabla_agregar(uint32_t pid, char* path) {
-    t_entrada_tabla* entrada = malloc(sizeof(t_entrada_tabla));
-    entrada->pid = pid;
-    entrada->path = strdup(path);
-    list_add(tabla_procesos, entrada);
-}
+    // Registros de la CPU
+    uint32_t PC;
+    uint8_t  AX, BX, CX, DX;
+    uint32_t EAX, EBX, ECX, EDX;
+    uint32_t SI, DI;
 
-static uint32_t pid_buscado;
+    char* path;
 
-bool mismo_pid(void* elemento) {
-    t_entrada_tabla* entrada = (t_entrada_tabla*) elemento;
-    return entrada->pid == pid_buscado;
-}
+    // Tabla de segmentos
+    t_list* segmentos;
 
-char* tabla_buscar(uint32_t pid) {
-    pid_buscado = pid;
-    t_entrada_tabla* entrada = list_find(tabla_procesos, mismo_pid);
-    if (entrada == NULL) return NULL;
-    return entrada->path;
-}
+} t_contexto;
+
+t_list* contextos;
+pthread_mutex_t mutex_contextos;
 
 /* 
 Dado el path de un archivo de instrucciones y un numero de linea (PC),
@@ -74,6 +69,48 @@ int obtener_instruccion(const char* path, uint32_t pc, char* buffer) {
     strncpy(buffer, "EXIT", MAX_LINE);
     return 0;
 }
+
+/* Crea un nuevo contexto de ejecucion para un proceso.
+   Inicializa todos los registros en 0 (el proceso aun no ejecuto nada)
+   y crea una tabla de segmentos vacia (aun no tiene memoria asignada).
+   Devuelve un puntero al contexto creado. */
+
+t_contexto* contexto_crear(uint32_t pid, char* path) {
+    t_contexto* ctx = malloc(sizeof(t_contexto));
+
+    ctx->pid = pid;
+    ctx->path = strdup(path);
+
+    // Registros todos en 0
+    ctx->PC = 0;
+    ctx->AX = 0; ctx->BX = 0; ctx->CX = 0; ctx->DX = 0;
+    ctx->EAX = 0; ctx->EBX = 0; ctx->ECX = 0; ctx->EDX = 0;
+    ctx->SI = 0; ctx->DI = 0;
+
+    // Tabla de segmentos vacía
+    ctx->segmentos = list_create();
+
+    return ctx;
+}
+
+
+/* Busca y devuelve el contexto de ejecucion de un proceso dado su PID.
+   Usa una variable global auxiliar (ctx_pid_buscado) porque list_find
+   solo acepta funciones de comparacion con un unico parametro.
+   Devuelve NULL si no encuentra el contexto. */
+   
+static uint32_t ctx_pid_buscado;
+
+bool mismo_pid_contexto(void* elemento) {
+    t_contexto* ctx = (t_contexto*) elemento;
+    return ctx->pid == ctx_pid_buscado;
+}
+
+t_contexto* contexto_buscar(uint32_t pid) {
+    ctx_pid_buscado = pid;
+    return list_find(contextos, mismo_pid_contexto);
+}
+
 
 // El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
 
@@ -123,26 +160,25 @@ void* atender_cliente_memory(void* arg) {
             Recibe PID y PC, busca la instruccion en el archivo
             y se la devuelve a la CPU.*/
             
-            case OP_FETCH: {
-                uint32_t pid, pc;
-                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-                recv(fd, &pc, sizeof(uint32_t), MSG_WAITALL);
+        case OP_FETCH: {
+            uint32_t pid, pc;
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+            recv(fd, &pc, sizeof(uint32_t), MSG_WAITALL);
 
-                char* path = tabla_buscar(pid);
+            char respuesta[MAX_LINE];
+            memset(respuesta, 0, MAX_LINE);
 
-                char respuesta[MAX_LINE];
-                memset(respuesta, 0, MAX_LINE);
+            t_contexto* ctx = contexto_buscar(pid);
 
-                if (path == NULL) {
-                    strncpy(respuesta, "EXIT", MAX_LINE);
-                } else {
-                    obtener_instruccion(path, pc, respuesta);
-                }
+            if (ctx == NULL) {
+                strncpy(respuesta, "EXIT", MAX_LINE);
+            } else {
+                obtener_instruccion(ctx->path, pc, respuesta);
+            }
 
-                printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
-
-                send(fd, respuesta, MAX_LINE, 0);
-                break;
+            printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
+            send(fd, respuesta, MAX_LINE, 0);
+            break;
             }
 
             /* El Scheduler pregunta cuanto espacio libre hay.
@@ -159,16 +195,22 @@ void* atender_cliente_memory(void* arg) {
             // El Scheduler avisa que creo un proceso nuevo.
             // Recibimos el PID y el path del archivo y los agregamos a la tabla.
             case OP_CREAR_PROCESO: {
-                uint32_t pid;
-                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+            uint32_t pid;
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
 
-                char path[256];
-                recv(fd, path, 256, MSG_WAITALL);
+            char path[256];
+            recv(fd, path, 256, MSG_WAITALL);
 
-                tabla_agregar(pid, path);
+            // ctx es simplemente una variable que guarda la dirección de memoria del contexto que 
+            //cree con malloc dentro de contexto_crear.
+            t_contexto* ctx = contexto_crear(pid, path);
 
-                printf("## PID: %u - Proceso Creado\n", pid);
-                break;
+            pthread_mutex_lock(&mutex_contextos);
+            list_add(contextos, ctx);
+            pthread_mutex_unlock(&mutex_contextos);
+
+            printf("## PID: %u - Proceso Creado\n", pid);
+            break;
             }
 
             // La CPU quiere leer datos de memoria.
@@ -208,17 +250,15 @@ void* atender_cliente_memory(void* arg) {
     return NULL;
 }
 
+//---------------------------//
+// -------- MAIN ----------- //
+//---------------------------//
+
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
 
-    // Creamos la lista de procesos
-    tabla_procesos = list_create();
-
-    // Hardcodeamos los procesos por ahora
-    // Cuando el Scheduler mande la creacion de proceso, esto se reemplaza
-    tabla_agregar(0, "proceso0.psc");
-    tabla_agregar(1, "proceso1.psc");
-    tabla_agregar(2, "proceso2.psc");
+    contextos = list_create();
+    pthread_mutex_init(&mutex_contextos, NULL);
 
     // Iniciamos el servidor en el puerto 4444
     int fd_escucha = inicServ("4444");
@@ -245,5 +285,6 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
+
 
 
