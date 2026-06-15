@@ -287,7 +287,11 @@ int main(int argc, char* argv[]) {
             "127.0.0.1",
             "4446"
         );
-
+    int fd_memory_stick = creaConex("127.0.0.1", "4447");
+    handC(fd_memory_stick, MODULO_CPU);
+    uint32_t id_cpu = 1;
+    send(fd_memory_stick, &id_cpu, sizeof(uint32_t), 0);
+    
     if(fd_scheduler == -1) {
 
         printf(

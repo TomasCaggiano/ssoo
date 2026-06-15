@@ -36,6 +36,8 @@ typedef struct {
 
 t_list* contextos;
 pthread_mutex_t mutex_contextos;
+int fd_memory_stick = -1;
+pthread_mutex_t mutex_memory_stick;
 
 /* 
 Dado el path de un archivo de instrucciones y un numero de linea (PC),
@@ -119,6 +121,94 @@ Puede atender tanto a la CPU como al Scheduler.
 Primero hace el handshake para saber que modulo se conecto,
 y despues entra en un loop recibiendo mensajes y respondiendo segun el tipo.*/
 
+int memory_stick_conectado(void) {
+    return fd_memory_stick != -1;
+}
+
+void enviar_error(int fd) {
+    int32_t error = -1;
+    send(fd, &error, sizeof(int32_t), 0);
+}
+
+void reenviar_lectura_a_memory_stick(int fd_cliente) {
+    uint32_t pid, direccion, tamanio;
+
+    recv(fd_cliente, &pid, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_cliente, &direccion, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_cliente, &tamanio, sizeof(uint32_t), MSG_WAITALL);
+
+    if (!memory_stick_conectado()) {
+        enviar_error(fd_cliente);
+        return;
+    }
+
+    int32_t operacion = OP_LEER_MEMORIA;
+    int32_t estado;
+
+    pthread_mutex_lock(&mutex_memory_stick);
+
+    send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
+    send(fd_memory_stick, &direccion, sizeof(uint32_t), 0);
+    send(fd_memory_stick, &tamanio, sizeof(uint32_t), 0);
+
+    recv(fd_memory_stick, &estado, sizeof(int32_t), MSG_WAITALL);
+    send(fd_cliente, &estado, sizeof(int32_t), 0);
+
+    if (estado == 0) {
+        void* buffer = malloc(tamanio);
+
+        recv(fd_memory_stick, buffer, tamanio, MSG_WAITALL);
+        send(fd_cliente, buffer, tamanio, 0);
+
+        free(buffer);
+    }
+
+    pthread_mutex_unlock(&mutex_memory_stick);
+
+    printf("## PID: %u - Lectura - Dir. Fisica: %u - Tamaño: %u\n",
+           pid, direccion, tamanio);
+}
+
+void reenviar_escritura_a_memory_stick(int fd_cliente) {
+    uint32_t pid, direccion, tamanio;
+
+    recv(fd_cliente, &pid, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_cliente, &direccion, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_cliente, &tamanio, sizeof(uint32_t), MSG_WAITALL);
+
+    void* buffer = malloc(tamanio);
+    recv(fd_cliente, buffer, tamanio, MSG_WAITALL);
+
+    if (!memory_stick_conectado()) {
+        free(buffer);
+        enviar_error(fd_cliente);
+        return;
+    }
+
+    int32_t operacion = OP_ESCRIBIR_MEMORIA;
+    int32_t estado;
+
+    pthread_mutex_lock(&mutex_memory_stick);
+
+    send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
+    send(fd_memory_stick, &direccion, sizeof(uint32_t), 0);
+    send(fd_memory_stick, &tamanio, sizeof(uint32_t), 0);
+    send(fd_memory_stick, buffer, tamanio, 0);
+
+    recv(fd_memory_stick, &estado, sizeof(int32_t), MSG_WAITALL);
+
+    pthread_mutex_unlock(&mutex_memory_stick);
+
+    send(fd_cliente, &estado, sizeof(int32_t), 0);
+
+    printf("## PID: %u - Escritura - Dir. Fisica: %u - Tamaño: %u\n",
+           pid, direccion, tamanio);
+
+    free(buffer);
+}
+
+
+
 void* atender_cliente_memory(void* arg) {
 
     /* Recuperamos el file descriptor del cliente.
@@ -133,11 +223,16 @@ void* atender_cliente_memory(void* arg) {
     int32_t tipo_modulo;
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
 
-    if (tipo_modulo == MODULO_CPU) {
-        printf("## CPU Conectada - FD: %d\n", fd);
-    } else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
-        printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
-    }
+   if (tipo_modulo == MODULO_CPU) {
+    printf("## CPU Conectada - FD: %d\n", fd);
+} else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
+    printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
+} else if (tipo_modulo == MODULO_MEMORIASTICK) {
+    pthread_mutex_lock(&mutex_memory_stick);
+    fd_memory_stick = fd;
+    pthread_mutex_unlock(&mutex_memory_stick);
+    printf("## Memory Stick Conectado - FD: %d\n", fd);
+}
 
     // Respondemos OK para confirmar la conexion
     int32_t ok = 0;
@@ -212,38 +307,19 @@ void* atender_cliente_memory(void* arg) {
             printf("## PID: %u - Proceso Creado\n", pid);
             break;
             }
-
-            // La CPU quiere leer datos de memoria.
-            // Por ahora solo respondemos OK sin implementar la lectura real.
             case OP_LEER_MEMORIA: {
-                uint32_t pid, direccion, tamanio;
-                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-                recv(fd, &direccion, sizeof(uint32_t), MSG_WAITALL);
-                recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
-
-                int32_t ok = 0;
-                send(fd, &ok, sizeof(int32_t), 0);
-
-                printf("## PID: %u - Lectura - Dir. Logica: %u - Tamaño: %u\n", pid, direccion, tamanio);
-                break;
+             reenviar_lectura_a_memory_stick(fd);
+             break;
             }
 
-            // La CPU quiere escribir datos en memoria.
-            // Por ahora solo respondemos OK sin implementar la escritura real.
             case OP_ESCRIBIR_MEMORIA: {
-                uint32_t pid, direccion, tamanio;
-                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-                recv(fd, &direccion, sizeof(uint32_t), MSG_WAITALL);
-                recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
-
-                int32_t ok = 0;
-                send(fd, &ok, sizeof(int32_t), 0);
-
-                printf("## PID: %u - Escritura - Dir. Logica: %u - Tamaño: %u\n", pid, direccion, tamanio);
-                break;
+             reenviar_escritura_a_memory_stick(fd);
+             break;
+            }
+            
             }
         }
-    }
+    
 
     // Cuando el cliente se desconecta cerramos el socket
     close(fd);
@@ -259,6 +335,7 @@ int main(int argc, char* argv[]) {
 
     contextos = list_create();
     pthread_mutex_init(&mutex_contextos, NULL);
+    pthread_mutex_init(&mutex_memory_stick, NULL);
 
     // Iniciamos el servidor en el puerto 4444
     int fd_escucha = inicServ("4444");
