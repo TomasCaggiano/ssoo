@@ -19,6 +19,11 @@ typedef struct {
 } t_segmento;
 
 typedef struct {
+    uint32_t base;
+    uint32_t tamanio;
+} t_hueco;
+
+typedef struct {
     uint32_t pid;
 
     // Registros de la CPU
@@ -34,8 +39,14 @@ typedef struct {
 
 } t_contexto;
 
+// VARIABLES GLOBALES
 t_list* contextos;
 pthread_mutex_t mutex_contextos;
+
+t_list* huecos_libres;
+pthread_mutex_t mutex_huecos;
+
+char* algoritmo_asignacion = "BEST"; // o "WORST"
 
 /* 
 Dado el path de un archivo de instrucciones y un numero de linea (PC),
@@ -111,6 +122,35 @@ t_contexto* contexto_buscar(uint32_t pid) {
     return list_find(contextos, mismo_pid_contexto);
 }
 
+t_hueco* best_fit(uint32_t tamanio) {
+    t_hueco* mejor = NULL;
+    for (int i = 0; i < list_size(huecos_libres); i++) {
+        t_hueco* hueco = list_get(huecos_libres, i);
+        if (hueco->tamanio >= tamanio && (mejor == NULL || hueco->tamanio < mejor->tamanio)) {
+            mejor = hueco;
+        }
+    }
+    return mejor;
+}
+
+t_hueco* worst_fit(uint32_t tamanio) {
+    t_hueco* mejor = NULL;
+    for (int i = 0; i < list_size(huecos_libres); i++) {
+        t_hueco* hueco = list_get(huecos_libres, i);
+        if (hueco->tamanio >= tamanio && (mejor == NULL || hueco->tamanio > mejor->tamanio)) {
+            mejor = hueco;
+        }
+    }
+    return mejor;
+}
+
+t_hueco* seleccionar_hueco(uint32_t tamanio) {
+    if (strcmp(algoritmo_asignacion, "BEST") == 0) {
+        return best_fit(tamanio);
+    } else {
+        return worst_fit(tamanio);
+    }
+}
 
 // El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
 
@@ -242,6 +282,49 @@ void* atender_cliente_memory(void* arg) {
                 printf("## PID: %u - Escritura - Dir. Logica: %u - Tamaño: %u\n", pid, direccion, tamanio);
                 break;
             }
+
+            case OP_CREAR_SEGMENTO: {
+                uint32_t pid, id_segmento, tamanio;
+                recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &id_segmento, sizeof(uint32_t), MSG_WAITALL);
+                recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
+
+                t_contexto* ctx = contexto_buscar(pid);
+                if(ctx == NULL){
+                    int32_t error = -1;
+                    send(fd, &error, sizeof(int32_t), 0);
+                    break;
+                }
+
+                // El enunciado dice que en ese caso hay que disparar la compactación. 
+                // Pero eso lo dejamos para después porque es complejo.
+                t_hueco* hueco = seleccionar_hueco(tamanio);
+                if (hueco == NULL ){
+                    int32_t error = -1;
+                    send(fd, &error, sizeof(int32_t), 0);
+                    break;
+                }
+
+                t_segmento* seg = malloc(sizeof(t_segmento));
+                seg->id = id_segmento;
+                seg->base = hueco->base;
+                seg->limite = tamanio;
+
+                list_add(ctx->segmentos, seg);
+                hueco->base += tamanio;
+                hueco->tamanio -= tamanio;
+
+                if(hueco->tamanio == 0){
+                    list_remove_element(huecos_libres, hueco);
+                    free(hueco);
+                }
+
+                printf("## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
+
+                int32_t ok = 0;
+                send(fd, &ok, sizeof(int32_t), 0);
+                break;
+            }
         }
     }
 
@@ -259,6 +342,22 @@ int main(int argc, char* argv[]) {
 
     contextos = list_create();
     pthread_mutex_init(&mutex_contextos, NULL);
+
+    huecos_libres = list_create();
+    pthread_mutex_init(&mutex_huecos, NULL);
+
+    t_hueco* hueco_inicial = malloc(sizeof(t_hueco));
+    hueco_inicial->base = 0;
+    hueco_inicial->tamanio = 1024;
+    list_add(huecos_libres, hueco_inicial);
+
+    //Contextos hardcodeados para testing 
+    t_contexto* ctx0 = contexto_crear(0, "proceso0.psc");
+    t_contexto* ctx1 = contexto_crear(1, "proceso0.psc");
+    t_contexto* ctx2 = contexto_crear(2, "proceso0.psc");
+    list_add(contextos, ctx0);
+    list_add(contextos, ctx1);
+    list_add(contextos, ctx2);
 
     // Iniciamos el servidor en el puerto 4444
     int fd_escucha = inicServ("4444");
