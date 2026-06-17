@@ -167,7 +167,7 @@ int main(int argc, char* argv[]) {
 
     t_memory_stick stick;
 
-    stick.tamanio = atoi(argv[1]);
+    stick.tamanio = atoi(argv[2]);
 
     if (stick.tamanio == 0) {
         printf("El tamanio de memoria debe ser mayor a 0\n");
@@ -183,7 +183,7 @@ int main(int argc, char* argv[]) {
     }
 
     memset(stick.memoria, 0, stick.tamanio);
-
+    
     int fd_kernel_memory = creaConex("127.0.0.1", PUERTO_KERNEL_MEMORY);
 
     if (fd_kernel_memory == -1) {

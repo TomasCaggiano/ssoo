@@ -282,35 +282,35 @@ void *atender_cliente_memory(void *arg)
     int32_t tipo_modulo;
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
 
-    if (tipo_modulo == MODULO_CPU)
-    {
-        printf("## CPU Conectada - FD: %d\n", fd);
+    if (tipo_modulo == MODULO_CPU) {
+    printf("## CPU Conectada - FD: %d\n", fd);
+    } else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
+    printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
+    } else if (tipo_modulo == MODULO_MEMORIASTICK) {
+    pthread_mutex_lock(&mutex_memory_stick);
+    fd_memory_stick = fd;
+    pthread_mutex_unlock(&mutex_memory_stick);
     }
-    else if (tipo_modulo == MODULO_KERNELSCHEDULER)
-    {
-        printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
-    }
-    else if (tipo_modulo == MODULO_MEMORIASTICK)
-    {
-        pthread_mutex_lock(&mutex_memory_stick);
-        fd_memory_stick = fd;
-        pthread_mutex_unlock(&mutex_memory_stick);
 
-        // Leemos el tamaño que manda el Memory Stick
-        uint32_t tamanio_stick;
-        recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL);
+    // Respondemos OK para confirmar la conexion
+    int32_t resultado_ok = 0;
+    send(fd, &resultado_ok, sizeof(int32_t), 0);
 
-        // Creamos un hueco con ese tamaño
-        t_hueco *hueco = malloc(sizeof(t_hueco));
-        hueco->base = 0;
-        hueco->tamanio = tamanio_stick;
+    // Despues del OK, leemos el tamaño del Memory Stick
+    if (tipo_modulo == MODULO_MEMORIASTICK) {
+    uint32_t tamanio_stick;
+    recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL);
 
-        pthread_mutex_lock(&mutex_huecos);
-        list_add(huecos_libres, hueco);
-        pthread_mutex_unlock(&mutex_huecos);
+    t_hueco* hueco = malloc(sizeof(t_hueco));
+    hueco->base = 0;
+    hueco->tamanio = tamanio_stick;
 
-        printf("## Memory Stick de %u bytes Conectado - FD: %d\n", tamanio_stick, fd);
-    }
+    pthread_mutex_lock(&mutex_huecos);
+    list_add(huecos_libres, hueco);
+    pthread_mutex_unlock(&mutex_huecos);
+
+    printf("## Memory Stick de %u bytes Conectado - FD: %d\n", tamanio_stick, fd);
+}
 
     // Respondemos OK para confirmar la conexion
     int32_t ok = 0;
