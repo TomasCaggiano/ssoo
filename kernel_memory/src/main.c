@@ -42,7 +42,7 @@ typedef struct
 
 } t_contexto;
 
-// VARIABLES GLOBALES
+// =========== VARIABLES GLOBALES ================
 t_list *contextos;
 pthread_mutex_t mutex_contextos;
 
@@ -53,6 +53,13 @@ char *algoritmo_asignacion = "BEST"; // o "WORST"
 
 int fd_memory_stick = -1;
 pthread_mutex_t mutex_memory_stick;
+
+// TODO: leer SEGMENT_MAX_SIZE del archivo de configuración (memory.config)
+// Por ahora hardcodeado en 256 hasta implementar lectura de config
+// Usar config_get_int_value(config, "SEGMENT_MAX_SIZE")
+uint32_t tam_max_segmento = 256;
+
+//================================================
 
 /*
 Dado el path de un archivo de instrucciones y un numero de linea (PC),
@@ -267,6 +274,63 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
     free(buffer);
 }
 
+void enviar_contexto(int fd, t_contexto* ctx) {
+    // Registros
+    send(fd, &ctx->PC,  sizeof(uint32_t), 0);
+    send(fd, &ctx->AX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->BX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->CX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->DX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->EAX, sizeof(uint32_t), 0);
+    send(fd, &ctx->EBX, sizeof(uint32_t), 0);
+    send(fd, &ctx->ECX, sizeof(uint32_t), 0);
+    send(fd, &ctx->EDX, sizeof(uint32_t), 0);
+    send(fd, &ctx->SI,  sizeof(uint32_t), 0);
+    send(fd, &ctx->DI,  sizeof(uint32_t), 0);
+    
+    // Tabla de segmentos
+    uint32_t cantidad = list_size(ctx->segmentos);
+    send(fd, &cantidad, sizeof(uint32_t), 0);
+    send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
+
+    for (int i = 0; i < cantidad; i++) {
+        t_segmento* seg = list_get(ctx->segmentos, i);
+        send(fd, &seg->id,     sizeof(uint32_t), 0);
+        send(fd, &seg->base,   sizeof(uint32_t), 0);
+        send(fd, &seg->limite, sizeof(uint32_t), 0);
+    }
+}
+
+void recibir_contexto(int fd, t_contexto* ctx) {
+    // Registros
+    recv(fd, &ctx->PC,  sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->AX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd, &ctx->BX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd, &ctx->CX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd, &ctx->DX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd, &ctx->EAX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->EBX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->ECX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->EDX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->SI,  sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &ctx->DI,  sizeof(uint32_t), MSG_WAITALL);
+
+    // Tabla de segmentos
+    uint32_t cantidad;
+    recv(fd, &cantidad, sizeof(uint32_t), MSG_WAITALL);
+
+    // Limpiamos la lista vieja
+    list_clean_and_destroy_elements(ctx->segmentos, free);
+
+    for (int i = 0; i < cantidad; i++) {
+        t_segmento* seg = malloc(sizeof(t_segmento));
+        recv(fd, &seg->id,     sizeof(uint32_t), MSG_WAITALL);
+        recv(fd, &seg->base,   sizeof(uint32_t), MSG_WAITALL);
+        recv(fd, &seg->limite, sizeof(uint32_t), MSG_WAITALL);
+        list_add(ctx->segmentos, seg);
+    }
+}
+
 void *atender_cliente_memory(void *arg)
 {
 
@@ -463,8 +527,48 @@ void *atender_cliente_memory(void *arg)
             send(fd, &ok, sizeof(int32_t), 0);
             break;
         }
+
+
+        case OP_OBTENER_CONTEXTO: {
+         uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+        t_contexto* ctx = contexto_buscar(pid);
+
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
+        }
+
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
+
+        enviar_contexto(fd, ctx);
+        break;
+        
+        }
+
+        case OP_GUARDAR_CONTEXTO: {
+        uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+        t_contexto* ctx = contexto_buscar(pid);
+
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
+        }
+
+        recibir_contexto(fd, ctx);
+
+        int32_t resultado_ok = 0;
+        send(fd, &resultado_ok, sizeof(int32_t), 0);
+        break;
         }
     }
+}
 
     // Cuando el cliente se desconecta cerramos el socket
     close(fd);
