@@ -234,6 +234,10 @@ void* atender_cliente_memory(void* arg) {
     printf("## Memory Stick Conectado - FD: %d\n", fd);
 }
 
+else if (tipo_modulo == MODULO_SWAP) {
+    printf("## SWAP Conectado - FD: %d\n", fd);
+}
+
     // Respondemos OK para confirmar la conexion
     int32_t ok = 0;
     send(fd, &ok, sizeof(int32_t), 0);

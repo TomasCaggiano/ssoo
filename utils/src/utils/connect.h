@@ -12,10 +12,15 @@ typedef enum {
 
 typedef enum {
     OP_FETCH = 1,
-    OP_ESPACIO_LIBRE = 2,  
-    OP_CREAR_PROCESO = 3,  
-    OP_LEER_MEMORIA = 4,
-    OP_ESCRIBIR_MEMORIA = 5,
+    OP_ESPACIO_LIBRE,
+    OP_CREAR_PROCESO,
+    OP_LEER_MEMORIA,
+    OP_ESCRIBIR_MEMORIA,
+
+    OP_INFO_SWAP,
+    OP_LEER_SWAP,
+    OP_ESCRIBIR_SWAP
+
 } t_operacion;
 
 
