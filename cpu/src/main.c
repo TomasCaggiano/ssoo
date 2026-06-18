@@ -157,32 +157,32 @@ int leer_memoria(
 
 // ================= MMU =================
 
-uint32_t traducir_direccion(
-    uint32_t dir_logica,
-    uint32_t tam_max_segmento,
-    t_segmento* tabla,
-    uint32_t cantidad
-) {
-    uint32_t num_segmento = dir_logica / tam_max_segmento;
+int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
+                                    uint32_t tam_max_segmento, t_segmento* tabla,
+                                    uint32_t cantidad, uint32_t* dir_fisica){
+    
+    uint32_t nro_segmento = dir_logica / tam_max_segmento;
     uint32_t desplazamiento = dir_logica % tam_max_segmento;
 
-    for (uint32_t i = 0; i < cantidad; i++) {
-        if (tabla[i].id == num_segmento) {
-            return tabla[i].base + desplazamiento;
+    for(uint32_t i=0;i<cantidad;i++){
+        if(tabla[i].id == nro_segmento){
+
+            if(desplazamiento + tamanio > tabla[i].limite){
+                return -1; // SEG_FAULT
+            }
+
+            *dir_fisica = tabla[i].base + desplazamiento;
+            return 0;
         }
     }
 
-    return UINT32_MAX; // segmento no encontrado
+    return -1;
 }
 
-int ejecutar(
-     t_cpu* cpu,
-    t_instruccion inst,
-    int fd_memory_stick,
-    t_segmento* tabla,
-    uint32_t cantidad_segmentos,
-    uint32_t tam_max_segmento
-) {
+int ejecutar(t_cpu* cpu, t_instruccion inst,
+    int fd_memory_stick, t_segmento* tabla,
+    uint32_t cantidad_segmentos, uint32_t tam_max_segmento) {
+    
     if (strcmp(inst.opcode, "NOOP") == 0) {
         return 0;
     }
@@ -278,30 +278,134 @@ int ejecutar(
         return -1;
     }
 
+    if(strcmp(inst.opcode,"MOV_IN")==0){
+
+    uint32_t* reg_datos = get_registro(cpu,inst.op1);
+
+    uint32_t dir_fisica;
+
+    if(
+        traducir_direccion(
+            cpu->SI,
+            sizeof(uint32_t),
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &dir_fisica
+        ) == -1
+    ){
+        return 99; // SEG_FAULT
+    }
+
+    leer_memoria(
+        fd_memory_stick,
+        dir_fisica,
+        reg_datos,
+        sizeof(uint32_t)
+    );
+
     return 0;
 }
 
-void devolver_pid_al_scheduler(
-    int fd_scheduler,
-    uint32_t pid
-) {
-    send(
-        fd_scheduler,
-        &pid,
-        sizeof(uint32_t),
-        0
+    if(strcmp(inst.opcode,"MOV_OUT")==0){
+
+    uint32_t* reg_datos = get_registro(cpu,inst.op1);
+
+    uint32_t dir_fisica;
+
+    if(
+        traducir_direccion(
+            cpu->DI,
+            sizeof(uint32_t),
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &dir_fisica
+        ) == -1
+    ){
+        return 99;
+    }
+
+    escribir_memoria(
+        fd_memory_stick,
+        dir_fisica,
+        reg_datos,
+        sizeof(uint32_t)
     );
+
+    return 0;
+}
+
+    if(strcmp(inst.opcode,"COPY_MEM")==0){
+
+    uint32_t* reg_tam = get_registro(cpu,inst.op1);
+
+    uint32_t tam = *reg_tam;
+
+    uint32_t origen;
+    uint32_t destino;
+
+    if(
+        traducir_direccion(
+            cpu->SI,
+            tam,
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &origen
+        ) == -1
+    ) return 99;
+
+    if(
+        traducir_direccion(
+            cpu->DI,
+            tam,
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &destino
+        ) == -1
+    ) return 99;
+
+    void* buffer = malloc(tam);
+
+    leer_memoria(
+        fd_memory_stick,
+        origen,
+        buffer,
+        tam
+    );
+
+    escribir_memoria(
+        fd_memory_stick,
+        destino,
+        buffer,
+        tam
+    );
+
+    free(buffer);
+
+    return 0;
+}
+
+    if(strcmp(inst.opcode,"MEM_ALLOC")==0){
+    return 3;
+}
+
+    if(strcmp(inst.opcode,"MEM_FREE")==0){
+    return 4;
+}
+
+return 0;
+}
+
+void devolver_pid_al_scheduler(int fd_scheduler, uint32_t pid) {
+    send(fd_scheduler, &pid, sizeof(uint32_t), 0);
 }
 
 
-int pedir_contexto(
-    int fd_kernel_memory,
-    uint32_t pid,
-    t_cpu* cpu,
-    t_segmento* tabla,
-    uint32_t* cantidad,
-    uint32_t* tam_max_segmento
-) {
+int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
+    t_segmento* tabla, uint32_t* cantidad, uint32_t* tam_max_segmento) {
     int32_t operacion = OP_OBTENER_CONTEXTO;
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
@@ -339,8 +443,7 @@ int guardar_contexto(
     uint32_t pid,
     t_cpu* cpu,
     t_segmento* tabla,
-    uint32_t cantidad
-) {
+    uint32_t cantidad) {
     int32_t operacion = OP_GUARDAR_CONTEXTO;
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
@@ -375,8 +478,7 @@ void ciclo_cpu(
     int fd_scheduler,
     int fd_kernel_memory,
     int fd_memory_stick,
-    uint32_t pid
-) {
+    uint32_t pid) {
     t_cpu cpu;
     memset(&cpu, 0, sizeof(t_cpu));
 
@@ -423,6 +525,7 @@ void ciclo_cpu(
 
             break;
         }
+        
 
         if (resultado == 2) {
             printf("Syscall %s - devuelvo proceso al Kernel Scheduler\n", inst.opcode);
@@ -434,7 +537,49 @@ void ciclo_cpu(
 
             break;
         }
+        if(resultado == 3){
 
+        int32_t op = OP_CREAR_SEGMENTO;
+
+        uint32_t id_segmento = atoi(inst.op1);
+        uint32_t tamanio = atoi(inst.op2);
+
+        send(fd_kernel_memory,&op,sizeof(int32_t),0);
+        send(fd_kernel_memory,&pid,sizeof(uint32_t),0);
+        send(fd_kernel_memory,&id_segmento,sizeof(uint32_t),0);
+        send(fd_kernel_memory,&tamanio,sizeof(uint32_t),0);
+
+        int32_t estado;
+        recv(fd_kernel_memory,&estado,sizeof(int32_t),MSG_WAITALL);
+
+    guardar_contexto(fd_kernel_memory, pid,
+        &cpu, tabla_segmentos, cantidad_segmentos);
+    devolver_pid_al_scheduler(fd_scheduler,pid);
+    
+    break;
+    }
+
+        if(resultado == 4){
+
+          int32_t op = OP_ELIMINAR_SEGMENTO;
+
+         uint32_t segmento = atoi(inst.op1);
+
+         send(fd_kernel_memory,&op,sizeof(int32_t),0);
+         send(fd_kernel_memory,&pid,sizeof(uint32_t),0);
+         send(fd_kernel_memory,&segmento,sizeof(uint32_t),0);
+
+         int32_t estado;
+         recv(fd_kernel_memory,&estado,sizeof(int32_t),MSG_WAITALL);
+
+         guardar_contexto( fd_kernel_memory, pid, &cpu,
+                                     tabla_segmentos, cantidad_segmentos);
+
+          devolver_pid_al_scheduler(fd_scheduler,pid);
+
+         break;
+        }
+        
         if (resultado == 0) {
             cpu.PC++;
         }
