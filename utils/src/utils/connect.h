@@ -18,8 +18,7 @@ typedef enum {
     OP_ESCRIBIR_MEMORIA = 5,
     OP_CREAR_SEGMENTO = 6,
     OP_OBTENER_CONTEXTO = 7,
-    OP_GUARDAR_CONTEXTO = 8,
-    OP_ELIMINAR_SEGMENTO = 9
+    OP_GUARDAR_CONTEXTO = 8 
 } t_operacion;
 
 

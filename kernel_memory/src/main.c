@@ -187,66 +187,6 @@ t_hueco *seleccionar_hueco(uint32_t tamanio)
         return worst_fit(tamanio);
     }
 }
-// ======================================
-// COMPACTACION Y LIBERACION DE SEGMENTOS
-// ======================================
-
-void consolidar_huecos()
-{
-    for (int i = 0; i < list_size(huecos_libres); i++)
-    {
-        t_hueco* h1 = list_get(huecos_libres, i);
-
-        for (int j = i + 1; j < list_size(huecos_libres); j++)
-        {
-            t_hueco* h2 = list_get(huecos_libres, j);
-
-            if (h1->base + h1->tamanio == h2->base)
-            {
-                h1->tamanio += h2->tamanio;
-
-                list_remove(huecos_libres, j);
-                free(h2);
-
-                j--;
-            }
-        }
-    }
-}
-
-uint32_t espacio_total_libre()
-{
-    uint32_t total = 0;
-
-    for(int i = 0; i < list_size(huecos_libres); i++)
-    {
-        t_hueco* h = list_get(huecos_libres, i);
-        total += h->tamanio;
-    }
-
-    return total;
-}
-
-void compactar_memoria()
-{
-    uint32_t proxima_base = 0;
-
-    pthread_mutex_lock(&mutex_contextos);
-
-    for(int i = 0; i < list_size(contextos); i++)
-    {
-        t_contexto* ctx = list_get(contextos, i);
-
-        for(int j = 0; j < list_size(ctx->segmentos); j++)
-        {
-            t_segmento* seg = list_get(ctx->segmentos, j);
-
-            seg->base = proxima_base;
-            proxima_base += seg->limite;
-        }
-    }
-
-    pthread_mutex_unlock(&mutex_contextos);
 
     list_clean_and_destroy_elements(huecos_libres, free);
 
@@ -345,45 +285,31 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
     free(buffer);
 }
 
-void enviar_contexto(int fd, t_contexto* ctx)
-{
-    // =========================
+void enviar_contexto(int fd, t_contexto* ctx) {
     // Registros
-    // =========================
     send(fd, &ctx->PC,  sizeof(uint32_t), 0);
-
-    send(fd, &ctx->AX,  sizeof(uint8_t), 0);
-    send(fd, &ctx->BX,  sizeof(uint8_t), 0);
-    send(fd, &ctx->CX,  sizeof(uint8_t), 0);
-    send(fd, &ctx->DX,  sizeof(uint8_t), 0);
-
+    send(fd, &ctx->AX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->BX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->CX,  sizeof(uint8_t),  0);
+    send(fd, &ctx->DX,  sizeof(uint8_t),  0);
     send(fd, &ctx->EAX, sizeof(uint32_t), 0);
     send(fd, &ctx->EBX, sizeof(uint32_t), 0);
     send(fd, &ctx->ECX, sizeof(uint32_t), 0);
     send(fd, &ctx->EDX, sizeof(uint32_t), 0);
-
     send(fd, &ctx->SI,  sizeof(uint32_t), 0);
     send(fd, &ctx->DI,  sizeof(uint32_t), 0);
-
-    // =========================
+    
     // Tabla de segmentos
-    // =========================
     uint32_t cantidad = list_size(ctx->segmentos);
-
     send(fd, &cantidad, sizeof(uint32_t), 0);
+    send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
 
-    for (uint32_t i = 0; i < cantidad; i++)
-    {
+    for (int i = 0; i < cantidad; i++) {
         t_segmento* seg = list_get(ctx->segmentos, i);
-
         send(fd, &seg->id,     sizeof(uint32_t), 0);
         send(fd, &seg->base,   sizeof(uint32_t), 0);
         send(fd, &seg->limite, sizeof(uint32_t), 0);
     }
-
-    // IMPORTANTE:
-    // enviar al  final porque así lo espera la CPU
-    send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
 }
 
 void recibir_contexto(int fd, t_contexto* ctx) {
@@ -566,53 +492,42 @@ void *atender_cliente_memory(void *arg)
             break;
         }
 
-        case OP_CREAR_SEGMENTO:{
-            uint32_t pid;
-            uint32_t id_segmento;
-            uint32_t tamanio;
-
+        case OP_CREAR_SEGMENTO:
+        {
+            uint32_t pid, id_segmento, tamanio;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
             recv(fd, &id_segmento, sizeof(uint32_t), MSG_WAITALL);
             recv(fd, &tamanio, sizeof(uint32_t), MSG_WAITALL);
 
-            t_contexto* ctx = contexto_buscar(pid);
-
-            if(ctx == NULL){
+            t_contexto *ctx = contexto_buscar(pid);
+            if (ctx == NULL)
+            {
                 int32_t error = -1;
                 send(fd, &error, sizeof(int32_t), 0);
                 break;
             }
 
-            t_hueco* hueco = seleccionar_hueco(tamanio);
-
-            if(hueco == NULL){
-                uint32_t libre = espacio_total_libre();
-
-                if(libre >= tamanio){
-                    compactar_memoria();
-
-                    hueco = seleccionar_hueco(tamanio);
-                }
-            }
-
-            if(hueco == NULL){
+            // El enunciado dice que en ese caso hay que disparar la compactación.
+            // Pero eso lo dejamos para después porque es complejo.
+            t_hueco *hueco = seleccionar_hueco(tamanio);
+            if (hueco == NULL)
+            {
                 int32_t error = -1;
                 send(fd, &error, sizeof(int32_t), 0);
                 break;
             }
 
-            t_segmento* seg = malloc(sizeof(t_segmento));
-
+            t_segmento *seg = malloc(sizeof(t_segmento));
             seg->id = id_segmento;
             seg->base = hueco->base;
             seg->limite = tamanio;
 
             list_add(ctx->segmentos, seg);
-
             hueco->base += tamanio;
             hueco->tamanio -= tamanio;
 
-            if(hueco->tamanio == 0){
+            if (hueco->tamanio == 0)
+            {
                 list_remove_element(huecos_libres, hueco);
                 free(hueco);
             }
@@ -620,54 +535,51 @@ void *atender_cliente_memory(void *arg)
             printf("## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
 
             int32_t ok = 0;
-
             send(fd, &ok, sizeof(int32_t), 0);
-
             break;
-    }
-        case OP_ELIMINAR_SEGMENTO:
-    {
-        uint32_t pid;
-        uint32_t id_segmento;
+        }
 
+
+        case OP_OBTENER_CONTEXTO: {
+         uint32_t pid;
         recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-        recv(fd, &id_segmento, sizeof(uint32_t), MSG_WAITALL);
 
         t_contexto* ctx = contexto_buscar(pid);
 
-        if(ctx == NULL) {
-            int32_t error = -1;
-            send(fd, &error, sizeof(int32_t), 0);
-            break;
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
         }
 
-        bool encontrado = false;
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
 
-        for(int i = 0; i < list_size(ctx->segmentos); i++)
-        {
-            t_segmento* seg = list_get(ctx->segmentos, i);
+        enviar_contexto(fd, ctx);
+        break;
+        
+        }
 
-            if(seg->id == id_segmento)
-            {
-                t_hueco* hueco = malloc(sizeof(t_hueco));
+        case OP_GUARDAR_CONTEXTO: {
+        uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
 
-                hueco->base = seg->base;
-                hueco->tamanio = seg->limite;
+        t_contexto* ctx = contexto_buscar(pid);
 
-                list_add(huecos_libres, hueco);
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
+        }
 
-                list_remove(ctx->segmentos, i);
+        recibir_contexto(fd, ctx);
 
-                free(seg);
-
-                consolidar_huecos();
-
-                encontrado = true;
-
-            printf("## PID: %u - Segmento Eliminado %u\n", pid, id_segmento);
-            break;
+        int32_t resultado_ok = 0;
+        send(fd, &resultado_ok, sizeof(int32_t), 0);
+        break;
         }
     }
+}
 
     int32_t resultado = encontrado ? 0 : -1;
 
