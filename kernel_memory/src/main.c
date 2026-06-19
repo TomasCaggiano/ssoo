@@ -188,6 +188,17 @@ t_hueco *seleccionar_hueco(uint32_t tamanio)
     }
 }
 
+    list_clean_and_destroy_elements(huecos_libres, free);
+
+    t_hueco* nuevo = malloc(sizeof(t_hueco));
+
+    nuevo->base = proxima_base;
+    nuevo->tamanio = espacio_total_libre();
+
+    list_add(huecos_libres, nuevo);
+
+    printf("## Compactacion realizada\n");
+}
 // El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
 
 /* Esta funcion se ejecuta en un hilo separado por cada cliente que se conecta.
@@ -528,6 +539,54 @@ void *atender_cliente_memory(void *arg)
             break;
         }
 
+
+        case OP_OBTENER_CONTEXTO: {
+         uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+        t_contexto* ctx = contexto_buscar(pid);
+
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
+        }
+
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
+
+        enviar_contexto(fd, ctx);
+        break;
+        
+        }
+
+        case OP_GUARDAR_CONTEXTO: {
+        uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+        t_contexto* ctx = contexto_buscar(pid);
+
+        if (ctx == NULL) {
+        int32_t error = -1;
+        send(fd, &error, sizeof(int32_t), 0);
+        break;
+        }
+
+        recibir_contexto(fd, ctx);
+
+        int32_t resultado_ok = 0;
+        send(fd, &resultado_ok, sizeof(int32_t), 0);
+        break;
+        }
+    }
+}
+
+    int32_t resultado = encontrado ? 0 : -1;
+
+    send(fd, &resultado, sizeof(int32_t), 0);
+
+    break;
+}
 
         case OP_OBTENER_CONTEXTO: {
          uint32_t pid;
