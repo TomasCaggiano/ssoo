@@ -14,6 +14,12 @@
 
 #define MAX_LINE 128
 
+// FIX (bug #8): se define un maximo explicito para la tabla de segmentos
+// y se usa tanto para el tamanio del array como para validar la cantidad
+// recibida desde Kernel Memory, evitando escribir fuera de los limites
+// del array si llega un valor de "cantidad" mayor al esperado.
+#define MAX_SEGMENTOS 64
+
 typedef struct {
     uint32_t PC;
 
@@ -214,7 +220,15 @@ int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
 
     return -1;
 }
-int check_interrupt(int fd_interrupt) {
+// FIX (bug #3): la funcion estaba definida con un solo parametro
+// (fd_interrupt) pero se la llamaba con dos (fd_scheduler, pid) en
+// ciclo_cpu(). Eso no compila. Se agrega el parametro pid; por ahora
+// no se usa dentro de la funcion (el chequeo sigue siendo solo sobre
+// el socket), pero queda disponible para el dia que el protocolo de
+// interrupcion necesite validar a que pid esta dirigida la interrupcion.
+int check_interrupt(int fd_interrupt, uint32_t pid) {
+    (void)pid; // todavia no se usa, ver comentario arriba
+
     int flag;
     int r = recv(fd_interrupt, &flag, sizeof(int), MSG_DONTWAIT);
 
@@ -361,13 +375,13 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
     return 0;
 }
 
-    
-    if (reg != NULL) {
-        leer_memoria(fd_memory_stick, dir_fisica, reg, sizeof(uint32_t));
-    }
-
-    return 0;
-}
+    // FIX (bug #2): aca habia un bloque de codigo "huerfano" -- un
+    // resto de copy-paste que quedo fuera del if de READ_MEM, usando
+    // las variables `reg` y `dir_fisica` que ya habian dejado de existir
+    // (estaban declaradas dentro del bloque anterior, que cierra con
+    // `return 0; }` justo arriba). Eso no compila ("undeclared
+    // identifier"). Se elimina por completo: la logica de READ_MEM ya
+    // esta completa en el bloque de arriba.
 
     if (strcmp(inst.opcode, "STDOUT") == 0) {
         return 2;
@@ -387,14 +401,25 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
 
     if(strcmp(inst.opcode,"MOV_IN")==0){
 
-    uint32_t* reg_datos = get_registro(cpu,inst.op1);
+    // FIX (bug #1): get_registro() requiere 3 argumentos
+    // (cpu, nombre, &size). Faltaba el tercero, lo cual no compila.
+    // Ademas se castea correctamente el void* devuelto, y se usa el
+    // tamanio real del registro (puede ser de 1 byte como AX/BX/CX/DX)
+    // en vez de asumir siempre 4 bytes, para no leer/escribir mas
+    // memoria de la que el registro realmente ocupa.
+    size_t size_reg;
+    void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+
+    if (reg_datos == NULL) {
+        return 0;
+    }
 
     uint32_t dir_fisica;
 
     if(
         traducir_direccion(
             cpu->SI,
-            sizeof(uint32_t),
+            (uint32_t)size_reg,
             tam_max_segmento,
             tabla,
             cantidad_segmentos,
@@ -408,7 +433,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         fd_memory_stick,
         dir_fisica,
         reg_datos,
-        sizeof(uint32_t)
+        (uint32_t)size_reg
     );
 
     return 0;
@@ -416,14 +441,21 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
 
     if(strcmp(inst.opcode,"MOV_OUT")==0){
 
-    uint32_t* reg_datos = get_registro(cpu,inst.op1);
+    // FIX (bug #1): mismo problema que en MOV_IN -- faltaba el tercer
+    // argumento de get_registro() y se asumia tamanio fijo de 4 bytes.
+    size_t size_reg;
+    void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+
+    if (reg_datos == NULL) {
+        return 0;
+    }
 
     uint32_t dir_fisica;
 
     if(
         traducir_direccion(
             cpu->DI,
-            sizeof(uint32_t),
+            (uint32_t)size_reg,
             tam_max_segmento,
             tabla,
             cantidad_segmentos,
@@ -437,7 +469,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         fd_memory_stick,
         dir_fisica,
         reg_datos,
-        sizeof(uint32_t)
+        (uint32_t)size_reg
     );
 
     return 0;
@@ -445,8 +477,20 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
 
     if(strcmp(inst.opcode,"COPY_MEM")==0){
 
-    uint32_t* reg_tam = get_registro(cpu,inst.op1);
-    uint32_t tam = *reg_tam;
+    // FIX (bug #1): faltaba el tercer argumento de get_registro().
+    // Se usa el tamanio real del registro (en general sera EAX/ECX/etc,
+    // de 4 bytes) en vez de asumir que el puntero apunta a un uint32_t,
+    // ya que get_registro puede devolver punteros a registros de 1 byte.
+    size_t size_reg;
+    void* reg_tam = get_registro(cpu, inst.op1, &size_reg);
+
+    if (reg_tam == NULL) {
+        return 0;
+    }
+
+    uint32_t tam = (size_reg == sizeof(uint8_t))
+        ? *(uint8_t*)reg_tam
+        : *(uint32_t*)reg_tam;
 
     uint32_t origen;
     uint32_t destino;
@@ -519,6 +563,21 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
 
     // Tabla de segmentos
     recv(fd_kernel_memory, cantidad, sizeof(uint32_t), MSG_WAITALL);
+
+    // FIX (bug #8): se valida que la cantidad recibida no exceda el
+    // tamanio real del array tabla_segmentos[MAX_SEGMENTOS] declarado
+    // en ciclo_cpu(). Sin este chequeo, una cantidad mayor a 64 (por
+    // ejemplo, datos corruptos o un Kernel Memory con un limite distinto)
+    // provocaria un buffer overflow al escribir tabla[i] para i >= 64.
+    if (*cantidad > MAX_SEGMENTOS) {
+        printf(
+            "ERROR: Kernel Memory informo %u segmentos, "
+            "supera el maximo soportado (%d). Truncando.\n",
+            *cantidad, MAX_SEGMENTOS
+        );
+        *cantidad = MAX_SEGMENTOS;
+    }
+
     for (uint32_t i = 0; i < *cantidad; i++) {
         recv(fd_kernel_memory, &tabla[i].id,     sizeof(uint32_t), MSG_WAITALL);
         recv(fd_kernel_memory, &tabla[i].base,   sizeof(uint32_t), MSG_WAITALL);
@@ -572,7 +631,10 @@ void ciclo_cpu(
     t_cpu cpu;
     memset(&cpu, 0, sizeof(t_cpu));
 
-    t_segmento tabla_segmentos[64];
+    // FIX (bug #8): se usa la constante MAX_SEGMENTOS en vez del literal
+    // 64, para que el tamanio del array y la validacion en
+    // pedir_contexto() queden siempre sincronizados.
+    t_segmento tabla_segmentos[MAX_SEGMENTOS];
     uint32_t cantidad_segmentos = 0;
     uint32_t tam_max_segmento = 0;
 
@@ -614,6 +676,8 @@ int resultado = ejecutar(
 );
 
 // ================= CHECK INTERRUPT =================
+// FIX (bug #3): check_interrupt() ahora recibe pid como segundo
+// argumento, acorde a su nueva firma (ver definicion mas arriba).
 if (check_interrupt(fd_scheduler, pid)) {
 
    guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
