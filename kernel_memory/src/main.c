@@ -11,6 +11,7 @@
 
 #define MAX_LINE  128
 
+
 // CheckPoint 3 
 typedef struct {
     uint32_t id;
@@ -37,7 +38,12 @@ typedef struct {
 t_list* contextos;
 pthread_mutex_t mutex_contextos;
 int fd_memory_stick = -1;
+int fd_swap = -1;
 pthread_mutex_t mutex_memory_stick;
+int swap_block_size = 0;
+int swap_total_size = 0;
+void escribir_en_swap(uint32_t bloque, void* buffer);
+void leer_de_swap(uint32_t bloque, void* buffer);
 
 /* 
 Dado el path de un archivo de instrucciones y un numero de linea (PC),
@@ -235,6 +241,9 @@ void* atender_cliente_memory(void* arg) {
 }
 
 else if (tipo_modulo == MODULO_SWAP) {
+
+    fd_swap = fd;
+
     printf("## SWAP Conectado - FD: %d\n", fd);
 }
 
@@ -251,6 +260,8 @@ else if (tipo_modulo == MODULO_SWAP) {
         int32_t operacion;
         int r = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
         if (r <= 0) break;
+
+        printf("Operacion recibida: %d\n", operacion);
 
         switch (operacion) {
 
@@ -320,6 +331,28 @@ else if (tipo_modulo == MODULO_SWAP) {
              reenviar_escritura_a_memory_stick(fd);
              break;
             }
+
+            case OP_INFO_SWAP: {
+
+                recv(fd, &swap_block_size, sizeof(int), MSG_WAITALL);
+                recv(fd, &swap_total_size, sizeof(int), MSG_WAITALL);
+
+                printf("## Info SWAP recibida\n");
+                printf("BLOCK_SIZE = %d\n", swap_block_size);
+                printf("SWAP_SIZE = %d\n", swap_total_size);
+
+                break;
+                }   
+
+            char buffer[64] = "Hola desde Kernel Memory";
+
+            escribir_en_swap(0, buffer);
+
+            char lectura[64] = {0};
+
+            leer_de_swap(0, lectura);
+
+            printf("Leido desde swap: %s\n", lectura);
             
             }
         }
@@ -353,6 +386,8 @@ int main(int argc, char* argv[]) {
         int* fd_cliente = malloc(sizeof(int));
         *fd_cliente = accept(fd_escucha, NULL, NULL);
 
+        printf("Nueva conexión aceptada. FD = %d\n", *fd_cliente);
+
         if (*fd_cliente == -1) {
             perror("accept");
             free(fd_cliente);
@@ -365,6 +400,36 @@ int main(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+void escribir_en_swap(uint32_t bloque, void* buffer)
+{
+    int32_t op = OP_ESCRIBIR_SWAP;
+
+    send(fd_swap, &op, sizeof(int32_t), 0);
+
+    send(fd_swap, &bloque, sizeof(uint32_t), 0);
+
+    send(fd_swap, buffer, swap_block_size, 0);
+
+    int32_t ok;
+
+    recv(fd_swap, &ok, sizeof(int32_t), MSG_WAITALL);
+
+    printf("Bloque %u escrito en SWAP\n", bloque);
+}
+
+void leer_de_swap(uint32_t bloque, void* buffer)
+{
+    int32_t op = OP_LEER_SWAP;
+
+    send(fd_swap, &op, sizeof(int32_t), 0);
+
+    send(fd_swap, &bloque, sizeof(uint32_t), 0);
+
+    recv(fd_swap, buffer, swap_block_size, MSG_WAITALL);
+
+    printf("Bloque %u leído de SWAP\n", bloque);
 }
 
 
