@@ -167,7 +167,7 @@ int main(int argc, char* argv[]) {
 
     t_memory_stick stick;
 
-    stick.tamanio = atoi(argv[2]);
+    stick.tamanio = atoi(argv[1]);
 
     if (stick.tamanio == 0) {
         printf("El tamanio de memoria debe ser mayor a 0\n");

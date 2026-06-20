@@ -18,7 +18,13 @@ typedef struct
     uint32_t base;
     uint32_t limite;
 } t_segmento;
+typedef struct {
+    uint32_t pid;
+    t_list *instrucciones;
+} t_programa;
 
+t_list *programas;
+pthread_mutex_t mutex_programas;
 typedef struct
 {
     uint32_t base;
@@ -67,35 +73,28 @@ lee el archivo linea por linea hasta llegar a la linea que corresponde
 al PC (Program Counter) y la guarda en el buffer. Si el PC esta fuera de rango devuelve "EXIT"
 */
 
-int obtener_instruccion(const char *path, uint32_t pc, char *buffer)
+char *obtener_instruccion(uint32_t pid, uint32_t pc)
 {
-    FILE *archivo = fopen(path, "r");
-    if (archivo == NULL)
-    {
-        printf("Error abriendo archivo: %s\n", path);
-        return -1;
-    }
+    pthread_mutex_lock(&mutex_programas);
 
-    char linea[MAX_LINE];
-    uint32_t linea_actual = 0;
-
-    while (fgets(linea, MAX_LINE, archivo))
+    for (int i = 0; i < list_size(programas); i++)
     {
-        linea[strcspn(linea, "\n")] = '\0'; // strcspn es una función de C que busca la primera
-        // ocurrencia de un caracter dentro de un string y te devuelve la posición donde lo encontró
-        if (linea_actual == pc)
+        t_programa *p = list_get(programas, i);
+
+        if (p->pid == pid)
         {
-            strncpy(buffer, linea, MAX_LINE);
-            fclose(archivo);
-            return 0;
+            pthread_mutex_unlock(&mutex_programas);
+
+            if (pc >= list_size(p->instrucciones))
+                return "EXIT";
+
+            char *instr = list_get(p->instrucciones, pc);
+return strdup(instr);
         }
-        linea_actual++;
     }
 
-    fclose(archivo);
-    // Si el PC está fuera de rango devolvemos EXIT
-    strncpy(buffer, "EXIT", MAX_LINE);
-    return 0;
+    pthread_mutex_unlock(&mutex_programas);
+    return "EXIT";
 }
 
 /* Crea un nuevo contexto de ejecucion para un proceso.
@@ -128,7 +127,39 @@ t_contexto *contexto_crear(uint32_t pid, char *path)
 
     return ctx;
 }
+void destruir_programa(t_programa *p)
+{
+    for (int i = 0; i < list_size(p->instrucciones); i++)
+        free(list_get(p->instrucciones, i));
 
+    list_destroy(p->instrucciones);
+    free(p);
+}
+void cargar_programa_en_memoria(uint32_t pid, char *path)
+{
+    t_programa *prog = malloc(sizeof(t_programa));
+    prog->pid = pid;
+    prog->instrucciones = list_create();
+
+    FILE *f = fopen(path, "r");
+if (!f) {
+    perror("fopen");
+    return;
+}
+    char linea[MAX_LINE];
+
+    while (fgets(linea, MAX_LINE, f))
+    {
+        linea[strcspn(linea, "\n")] = 0;
+        list_add(prog->instrucciones, strdup(linea));
+    }
+
+    fclose(f);
+
+    pthread_mutex_lock(&mutex_programas);
+    list_add(programas, prog);
+    pthread_mutex_unlock(&mutex_programas);
+}
 /* Busca y devuelve el contexto de ejecucion de un proceso dado su PID.
    Usa una variable global auxiliar (ctx_pid_buscado) porque list_find
    solo acepta funciones de comparacion con un unico parametro.
@@ -144,8 +175,14 @@ bool mismo_pid_contexto(void *elemento)
 
 t_contexto *contexto_buscar(uint32_t pid)
 {
+    pthread_mutex_lock(&mutex_contextos);
+
     ctx_pid_buscado = pid;
-    return list_find(contextos, mismo_pid_contexto);
+    t_contexto *ctx = list_find(contextos, mismo_pid_contexto);
+
+    pthread_mutex_unlock(&mutex_contextos);
+
+    return ctx;
 }
 
 t_hueco *best_fit(uint32_t tamanio)
@@ -175,30 +212,57 @@ t_hueco *worst_fit(uint32_t tamanio)
     }
     return mejor;
 }
-
-t_hueco *seleccionar_hueco(uint32_t tamanio)
+void compactar_memoria()
 {
-    if (strcmp(algoritmo_asignacion, "BEST") == 0)
+    pthread_mutex_lock(&mutex_contextos);
+    pthread_mutex_lock(&mutex_huecos);
+
+    uint32_t nueva_base = 0;
+
+    for (int i = 0; i < list_size(contextos); i++)
     {
-        return best_fit(tamanio);
+        t_contexto *ctx = list_get(contextos, i);
+
+        for (int j = 0; j < list_size(ctx->segmentos); j++)
+        {
+            t_segmento *seg = list_get(ctx->segmentos, j);
+
+            seg->base = nueva_base;
+            nueva_base += seg->limite;
+        }
     }
-    else
-    {
-        return worst_fit(tamanio);
-    }
-}
 
     list_clean_and_destroy_elements(huecos_libres, free);
 
-    t_hueco* nuevo = malloc(sizeof(t_hueco));
+    if (nueva_base < tam_max_segmento)
+    {
+        t_hueco *h = malloc(sizeof(t_hueco));
+        h->base = nueva_base;
+        h->tamanio = tam_max_segmento - nueva_base;
+        list_add(huecos_libres, h);
+    }
 
-    nuevo->base = proxima_base;
-    nuevo->tamanio = espacio_total_libre();
-
-    list_add(huecos_libres, nuevo);
+    pthread_mutex_unlock(&mutex_huecos);
+    pthread_mutex_unlock(&mutex_contextos);
 
     printf("## Compactacion realizada\n");
 }
+bool menor_segmento(void *a, void *b)
+{
+    return ((t_segmento*)a)->base < ((t_segmento*)b)->base;
+}
+bool hay_espacio_contiguo(uint32_t size)
+{
+    for (int i = 0; i < list_size(huecos_libres); i++)
+    {
+        t_hueco *h = list_get(huecos_libres, i);
+        if (h->tamanio >= size)
+            return true;
+    }
+    return false;
+}
+
+    
 // El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
 
 /* Esta funcion se ejecuta en un hilo separado por cada cliente que se conecta.
@@ -210,7 +274,17 @@ int memory_stick_conectado(void)
 {
     return fd_memory_stick != -1;
 }
+bool validar_segmento(t_contexto *ctx, uint32_t dir)
+{
+    for (int i = 0; i < list_size(ctx->segmentos); i++)
+    {
+        t_segmento *seg = list_get(ctx->segmentos, i);
 
+        if (dir >= seg->base && dir < seg->base + seg->limite)
+            return true;
+    }
+    return false;
+}
 void enviar_error(int fd)
 {
     int32_t error = -1;
@@ -341,7 +415,13 @@ void recibir_contexto(int fd, t_contexto* ctx) {
         list_add(ctx->segmentos, seg);
     }
 }
-
+t_hueco *seleccionar_hueco(uint32_t tamanio)
+{
+    if (strcmp(algoritmo_asignacion, "BEST") == 0)
+        return best_fit(tamanio);
+    else
+        return worst_fit(tamanio);
+}
 void *atender_cliente_memory(void *arg)
 {
 
@@ -427,7 +507,12 @@ void *atender_cliente_memory(void *arg)
             }
             else
             {
-                obtener_instruccion(ctx->path, pc, respuesta);
+                char *instr = obtener_instruccion(pid, pc);
+
+if (instr == NULL)
+    strncpy(respuesta, "EXIT", MAX_LINE);
+else
+    strncpy(respuesta, instr, MAX_LINE);
             }
 
             printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
@@ -467,7 +552,7 @@ void *atender_cliente_memory(void *arg)
             // ctx es simplemente una variable que guarda la dirección de memoria del contexto que
             // cree con malloc dentro de contexto_crear.
             t_contexto *ctx = contexto_crear(pid, path);
-
+            cargar_programa_en_memoria(pid, path);
             pthread_mutex_lock(&mutex_contextos);
             list_add(contextos, ctx);
             pthread_mutex_unlock(&mutex_contextos);
@@ -506,10 +591,22 @@ void *atender_cliente_memory(void *arg)
                 send(fd, &error, sizeof(int32_t), 0);
                 break;
             }
+if (!hay_espacio_contiguo(tamanio))
+{
+    int32_t aviso = 1;
+    send(fd, &aviso, sizeof(int32_t), 0);
+
+    int32_t ok;
+    recv(fd, &ok, sizeof(int32_t), MSG_WAITALL);
+
+    compactar_memoria();
+}
+
+t_hueco *hueco = seleccionar_hueco(tamanio);
 
             // El enunciado dice que en ese caso hay que disparar la compactación.
             // Pero eso lo dejamos para después porque es complejo.
-            t_hueco *hueco = seleccionar_hueco(tamanio);
+        
             if (hueco == NULL)
             {
                 int32_t error = -1;
@@ -522,15 +619,33 @@ void *atender_cliente_memory(void *arg)
             seg->base = hueco->base;
             seg->limite = tamanio;
 
-            list_add(ctx->segmentos, seg);
-            hueco->base += tamanio;
-            hueco->tamanio -= tamanio;
+            pthread_mutex_lock(&mutex_contextos);
+list_add(ctx->segmentos, seg);
+pthread_mutex_unlock(&mutex_contextos);
+pthread_mutex_lock(&mutex_huecos);
 
-            if (hueco->tamanio == 0)
-            {
-                list_remove_element(huecos_libres, hueco);
-                free(hueco);
-            }
+hueco->base += tamanio;
+hueco->tamanio -= tamanio;
+
+if (hueco->tamanio == 0)
+{
+    list_remove_element(huecos_libres, hueco);
+    free(hueco);
+}
+
+pthread_mutex_unlock(&mutex_huecos);
+
+            pthread_mutex_lock(&mutex_huecos);
+
+hueco->base += tamanio;
+hueco->tamanio -= tamanio;
+
+if (hueco->tamanio == 0) {
+    list_remove_element(huecos_libres, hueco);
+    free(hueco);
+}
+
+pthread_mutex_unlock(&mutex_huecos);
 
             printf("## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
 
@@ -538,8 +653,6 @@ void *atender_cliente_memory(void *arg)
             send(fd, &ok, sizeof(int32_t), 0);
             break;
         }
-
-
         case OP_OBTENER_CONTEXTO: {
          uint32_t pid;
         recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
@@ -574,61 +687,10 @@ void *atender_cliente_memory(void *arg)
 
         recibir_contexto(fd, ctx);
 
-        int32_t resultado_ok = 0;
-        send(fd, &resultado_ok, sizeof(int32_t), 0);
         break;
         }
     }
-}
-
-    int32_t resultado = encontrado ? 0 : -1;
-
-    send(fd, &resultado, sizeof(int32_t), 0);
-
-    break;
-}
-
-        case OP_OBTENER_CONTEXTO: {
-         uint32_t pid;
-        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-
-        t_contexto* ctx = contexto_buscar(pid);
-
-        if (ctx == NULL) {
-        int32_t error = -1;
-        send(fd, &error, sizeof(int32_t), 0);
-        break;
-        }
-
-        int32_t ok = 0;
-        send(fd, &ok, sizeof(int32_t), 0);
-
-        enviar_contexto(fd, ctx);
-        break;
-        
-        }
-
-        case OP_GUARDAR_CONTEXTO: {
-        uint32_t pid;
-        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-
-        t_contexto* ctx = contexto_buscar(pid);
-
-        if (ctx == NULL) {
-        int32_t error = -1;
-        send(fd, &error, sizeof(int32_t), 0);
-        break;
-        }
-
-        recibir_contexto(fd, ctx);
-
-        int32_t resultado_ok = 0;
-        send(fd, &resultado_ok, sizeof(int32_t), 0);
-        break;
-        }
     }
-}
-
     // Cuando el cliente se desconecta cerramos el socket
     close(fd);
     return NULL;
@@ -643,6 +705,8 @@ int main(int argc, char *argv[])
     saludar("kernel_memory");
 
     contextos = list_create();
+    programas = list_create();
+pthread_mutex_init(&mutex_programas, NULL);
     pthread_mutex_init(&mutex_contextos, NULL);
 
     huecos_libres = list_create();

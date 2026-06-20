@@ -17,10 +17,10 @@
 typedef struct {
     uint32_t PC;
 
-    uint32_t AX;
-    uint32_t BX;
-    uint32_t CX;
-    uint32_t DX;
+    uint8_t AX;
+    uint8_t BX;
+    uint8_t CX;
+    uint8_t DX;
 
     uint32_t EAX;
     uint32_t EBX;
@@ -30,7 +30,10 @@ typedef struct {
     uint32_t SI;
     uint32_t DI;
 } t_cpu;
-
+typedef struct {
+    uint32_t pid;
+    uint32_t motivo;
+} t_cpu_return;
 typedef struct {
     char opcode[20];
     char op1[20];
@@ -58,26 +61,59 @@ t_instruccion decode(char* linea) {
 
     return inst;
 }
+void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
 
-uint32_t* get_registro(t_cpu* cpu, char* nombre) {
-    if (strcmp(nombre, "PC") == 0) return &cpu->PC;
+    if (strcmp(nombre, "PC") == 0) {
+        if (size) *size = sizeof(cpu->PC);
+        return &cpu->PC;
+    }
 
-    if (strcmp(nombre, "AX") == 0) return &cpu->AX;
-    if (strcmp(nombre, "BX") == 0) return &cpu->BX;
-    if (strcmp(nombre, "CX") == 0) return &cpu->CX;
-    if (strcmp(nombre, "DX") == 0) return &cpu->DX;
+    if (strcmp(nombre, "AX") == 0) {
+        if (size) *size = sizeof(cpu->AX);
+        return &cpu->AX;
+    }
+    if (strcmp(nombre, "BX") == 0) {
+        if (size) *size = sizeof(cpu->BX);
+        return &cpu->BX;
+    }
+    if (strcmp(nombre, "CX") == 0) {
+        if (size) *size = sizeof(cpu->CX);
+        return &cpu->CX;
+    }
+    if (strcmp(nombre, "DX") == 0) {
+        if (size) *size = sizeof(cpu->DX);
+        return &cpu->DX;
+    }
 
-    if (strcmp(nombre, "EAX") == 0) return &cpu->EAX;
-    if (strcmp(nombre, "EBX") == 0) return &cpu->EBX;
-    if (strcmp(nombre, "ECX") == 0) return &cpu->ECX;
-    if (strcmp(nombre, "EDX") == 0) return &cpu->EDX;
+    if (strcmp(nombre, "EAX") == 0) {
+        if (size) *size = sizeof(cpu->EAX);
+        return &cpu->EAX;
+    }
+    if (strcmp(nombre, "EBX") == 0) {
+        if (size) *size = sizeof(cpu->EBX);
+        return &cpu->EBX;
+    }
+    if (strcmp(nombre, "ECX") == 0) {
+        if (size) *size = sizeof(cpu->ECX);
+        return &cpu->ECX;
+    }
+    if (strcmp(nombre, "EDX") == 0) {
+        if (size) *size = sizeof(cpu->EDX);
+        return &cpu->EDX;
+    }
 
-    if (strcmp(nombre, "SI") == 0) return &cpu->SI;
-    if (strcmp(nombre, "DI") == 0) return &cpu->DI;
+    if (strcmp(nombre, "SI") == 0) {
+        if (size) *size = sizeof(cpu->SI);
+        return &cpu->SI;
+    }
+    if (strcmp(nombre, "DI") == 0) {
+        if (size) *size = sizeof(cpu->DI);
+        return &cpu->DI;
+    }
 
+    if (size) *size = 0;
     return NULL;
 }
-
 int fetch_instruccion(
     int fd_kernel_memory,
     uint32_t pid,
@@ -178,7 +214,14 @@ int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
 
     return -1;
 }
+int check_interrupt(int fd_interrupt) {
+    int flag;
+    int r = recv(fd_interrupt, &flag, sizeof(int), MSG_DONTWAIT);
 
+    if (r <= 0) return 0;
+
+    return flag == 1;
+}
 int ejecutar(t_cpu* cpu, t_instruccion inst,
     int fd_memory_stick, t_segmento* tabla,
     uint32_t cantidad_segmentos, uint32_t tam_max_segmento) {
@@ -188,79 +231,143 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
     }
 
     if (strcmp(inst.opcode, "SET") == 0) {
-        uint32_t* reg = get_registro(cpu, inst.op1);
 
-        if (reg != NULL) {
-            *reg = atoi(inst.op2);
+    size_t size;
+    void* reg = get_registro(cpu, inst.op1, &size);
+
+    if (reg != NULL) {
+        if (size == sizeof(uint8_t)) {
+            *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
+        } else {
+            *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
         }
-
-        return 0;
     }
+
+    return 0;
+}
 
     if (strcmp(inst.opcode, "SUM") == 0) {
-        uint32_t* r1 = get_registro(cpu, inst.op1);
-        uint32_t* r2 = get_registro(cpu, inst.op2);
 
-        if (r1 != NULL && r2 != NULL) {
-            *r1 += *r2;
-        }
+    size_t s1, s2;
+    void* r1 = get_registro(cpu, inst.op1, &s1);
+    void* r2 = get_registro(cpu, inst.op2, &s2);
 
-        return 0;
+    if (r1 != NULL && r2 != NULL) {
+
+        uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+        uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+
+        uint32_t res = v1 + v2;
+
+        if (s1 == 1)
+            *(uint8_t*)r1 = (uint8_t)res;
+        else
+            *(uint32_t*)r1 = res;
     }
+
+    return 0;
+}
 
     if (strcmp(inst.opcode, "SUB") == 0) {
-        uint32_t* r1 = get_registro(cpu, inst.op1);
-        uint32_t* r2 = get_registro(cpu, inst.op2);
 
-        if (r1 != NULL && r2 != NULL) {
-            *r1 -= *r2;
-        }
+    size_t s1, s2;
+    void* r1 = get_registro(cpu, inst.op1, &s1);
+    void* r2 = get_registro(cpu, inst.op2, &s2);
 
-        return 0;
+    if (r1 != NULL && r2 != NULL) {
+
+        uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+        uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+
+        uint32_t res = v1 - v2;
+
+        if (s1 == 1)
+            *(uint8_t*)r1 = (uint8_t)res;
+        else
+            *(uint32_t*)r1 = res;
     }
 
-    if (strcmp(inst.opcode, "JNZ") == 0) {
-        uint32_t* reg = get_registro(cpu, inst.op1);
+    return 0;
+}
 
-        if (reg != NULL && *reg != 0) {
+    if (strcmp(inst.opcode, "JNZ") == 0) {
+    size_t size;
+    void* reg = get_registro(cpu, inst.op1, &size);
+
+    if (reg != NULL) {
+        uint32_t valor = 0;
+
+        if (size == sizeof(uint8_t))
+            valor = *(uint8_t*)reg;
+        else
+            valor = *(uint32_t*)reg;
+
+        if (valor != 0) {
             cpu->PC = atoi(inst.op2);
             return 1;
         }
-
-        return 0;
     }
+    return 0;
+}
 
     if (strcmp(inst.opcode, "WRITE_MEM") == 0) {
-        uint32_t direccion = atoi(inst.op1);
-        uint32_t* reg = get_registro(cpu, inst.op2);
 
-        if (reg != NULL) {
-            escribir_memoria(
-                fd_memory_stick,
-                direccion,
-                reg,
-                sizeof(uint32_t)
-            );
-        }
+    uint32_t direccion_logica = atoi(inst.op1);
+    uint32_t dir_fisica;
 
-        return 0;
+    if (traducir_direccion(
+            direccion_logica,
+            sizeof(uint32_t),
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &dir_fisica) == -1) {
+        return 99;
     }
+
+    size_t size;
+    void* reg = get_registro(cpu, inst.op2, &size);
+
+    if (reg != NULL) {
+        escribir_memoria(fd_memory_stick, dir_fisica, reg, size);
+    }
+
+    return 0;
+}
+    
 
     if (strcmp(inst.opcode, "READ_MEM") == 0) {
-        uint32_t direccion = atoi(inst.op1);
-        uint32_t* reg = get_registro(cpu, inst.op2);
 
-        if (reg != NULL) {
-            leer_memoria(
-                fd_memory_stick,
-                direccion,
-                reg,
-                sizeof(uint32_t)
-            );
-        }
+    uint32_t direccion_logica = atoi(inst.op1);
+    uint32_t dir_fisica;
 
-        return 0;
+    if (traducir_direccion(
+            direccion_logica,
+            sizeof(uint32_t),
+            tam_max_segmento,
+            tabla,
+            cantidad_segmentos,
+            &dir_fisica) == -1) {
+        return 99;
     }
+
+    size_t size;
+    void* reg = get_registro(cpu, inst.op2, &size);
+
+    if (reg != NULL) {
+        leer_memoria(fd_memory_stick, dir_fisica, reg, size);
+    }
+
+    return 0;
+}
+
+    
+    if (reg != NULL) {
+        leer_memoria(fd_memory_stick, dir_fisica, reg, sizeof(uint32_t));
+    }
+
+    return 0;
+}
 
     if (strcmp(inst.opcode, "STDOUT") == 0) {
         return 2;
@@ -339,52 +446,35 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
     if(strcmp(inst.opcode,"COPY_MEM")==0){
 
     uint32_t* reg_tam = get_registro(cpu,inst.op1);
-
     uint32_t tam = *reg_tam;
 
     uint32_t origen;
     uint32_t destino;
 
-    if(
-        traducir_direccion(
-            cpu->SI,
-            tam,
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &origen
-        ) == -1
-    ) return 99;
+    if(traducir_direccion(cpu->SI, tam,
+        tam_max_segmento, tabla,
+        cantidad_segmentos, &origen) == -1)
+        return 99;
 
-    if(
-        traducir_direccion(
-            cpu->DI,
-            tam,
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &destino
-        ) == -1
-    ) return 99;
+    if(traducir_direccion(cpu->DI, tam,
+        tam_max_segmento, tabla,
+        cantidad_segmentos, &destino) == -1)
+        return 99;
 
     void* buffer = malloc(tam);
+    if(buffer == NULL) return 99;
 
-    leer_memoria(
-        fd_memory_stick,
-        origen,
-        buffer,
-        tam
-    );
+    if(leer_memoria(fd_memory_stick, origen, buffer, tam) != 0){
+        free(buffer);
+        return 99;
+    }
 
-    escribir_memoria(
-        fd_memory_stick,
-        destino,
-        buffer,
-        tam
-    );
+    if(escribir_memoria(fd_memory_stick, destino, buffer, tam) != 0){
+        free(buffer);
+        return 99;
+    }
 
     free(buffer);
-
     return 0;
 }
 
@@ -488,33 +578,54 @@ void ciclo_cpu(
 
     if (pedir_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, &cantidad_segmentos, &tam_max_segmento) == -1) {
             printf("Error al obtener contexto del PID %u\n", pid);
-            devolver_pid_al_scheduler(fd_scheduler, pid);
+            t_cpu_return ret;
+ret.pid = pid;
+ret.motivo = -2;
+send(fd_scheduler, &ret, sizeof(ret), 0);
         return;
     }
 
     while (1) {
+        
         char linea[MAX_LINE];
         memset(linea, 0, MAX_LINE);
 
         if (fetch_instruccion(fd_kernel_memory, pid, cpu.PC, linea) == -1) {
             printf("Error al obtener instruccion de Kernel Memory\n");
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            devolver_pid_al_scheduler(fd_scheduler, pid);
+            t_cpu_return ret;
+ret.pid = pid;
+ret.motivo = -3;
+
+send(fd_scheduler, &ret, sizeof(ret), 0);
             break;
         }
 
         printf("FETCH PID %u PC %u: %s\n", pid, cpu.PC, linea);
 
         t_instruccion inst = decode(linea);
+int resultado = ejecutar(
+    &cpu,
+    inst,
+    fd_memory_stick,
+    tabla_segmentos,
+    cantidad_segmentos,
+    tam_max_segmento
+);
 
-        int resultado = ejecutar(
-            &cpu,
-            inst,
-            fd_memory_stick,
-            tabla_segmentos,
-            cantidad_segmentos,
-            tam_max_segmento
-        );
+// ================= CHECK INTERRUPT =================
+if (check_interrupt(fd_scheduler, pid)) {
+
+   guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+
+    t_cpu_return ret;
+    ret.pid = pid;
+    ret.motivo = -4; // interrupción
+
+    send(fd_scheduler, &ret, sizeof(ret), 0);
+
+    break;
+}
         if (resultado == -1) {
             printf("Proceso %u finalizado\n", pid);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
