@@ -6,19 +6,18 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <sys/socket.h>
+
+#include "protocolo_cpu.h"
 
 #define PUERTO_KERNEL_MEMORY "4444"
 #define PUERTO_SCHEDULER     "4446"
 #define PUERTO_MEMORY_STICK  "4447"
 
 #define MAX_LINE 128
-
-// FIX (bug #8): se define un maximo explicito para la tabla de segmentos
-// y se usa tanto para el tamanio del array como para validar la cantidad
-// recibida desde Kernel Memory, evitando escribir fuera de los limites
-// del array si llega un valor de "cantidad" mayor al esperado.
 #define MAX_SEGMENTOS 64
+#define TAM_MAX_BUFFER_IO 1024
 
 typedef struct {
     uint32_t PC;
@@ -36,21 +35,98 @@ typedef struct {
     uint32_t SI;
     uint32_t DI;
 } t_cpu;
-typedef struct {
-    uint32_t pid;
-    uint32_t motivo;
-} t_cpu_return;
+
 typedef struct {
     char opcode[20];
     char op1[20];
     char op2[20];
     char op3[20];
 } t_instruccion;
+
 typedef struct {
     uint32_t id;
     uint32_t base;
     uint32_t limite;
 } t_segmento;
+
+// ===================== Estado global de interrupcion =====================
+//
+// El hilo que escucha el socket de interrupcion (fd_interrupt) corre en
+// paralelo al hilo principal, que esta metido en el ciclo de ejecucion de
+// instrucciones (ciclo_cpu). Necesitan comunicarse de forma segura: el
+// hilo de interrupcion "marca" la bandera, el hilo principal la consulta
+// entre instruccion e instruccion (nunca a mitad de una, para no dejar
+// el contexto a medio guardar).
+typedef struct {
+    pthread_mutex_t mutex;
+    int flag;          // 1 si llego una interrupcion pendiente
+    uint32_t pid_objetivo;
+} t_estado_interrupcion;
+
+t_estado_interrupcion estado_interrupcion;
+
+void interrupcion_init(void) {
+    pthread_mutex_init(&estado_interrupcion.mutex, NULL);
+    estado_interrupcion.flag = 0;
+    estado_interrupcion.pid_objetivo = 0;
+}
+
+// Hilo dedicado a escuchar el socket de interrupcion. Se queda bloqueado
+// en recv() (no hace falta polling): cuando el Scheduler decide desalojar
+// a esta CPU, manda un t_interrupcion y este hilo lo recibe y marca la
+// bandera para que el hilo principal la vea en su proximo chequeo.
+typedef struct {
+    int fd_interrupt;
+} t_arg_hilo_interrupt;
+
+void* escuchar_interrupciones(void* arg) {
+    t_arg_hilo_interrupt* a = (t_arg_hilo_interrupt*) arg;
+    int fd_interrupt = a->fd_interrupt;
+    free(a);
+
+    while (1) {
+        t_interrupcion msg;
+
+        int recibidos = recv(
+            fd_interrupt,
+            &msg,
+            sizeof(t_interrupcion),
+            MSG_WAITALL
+        );
+
+        if (recibidos <= 0) {
+            printf("Se perdio la conexion del canal de interrupcion\n");
+            break;
+        }
+
+        pthread_mutex_lock(&estado_interrupcion.mutex);
+        estado_interrupcion.flag = 1;
+        estado_interrupcion.pid_objetivo = msg.pid;
+        pthread_mutex_unlock(&estado_interrupcion.mutex);
+
+        printf("[INTERRUPT] Recibida interrupcion para PID %u\n", msg.pid);
+    }
+
+    return NULL;
+}
+
+// Consultado por el ciclo de ejecucion entre instruccion e instruccion.
+// Devuelve 1 (y limpia la bandera) solo si la interrupcion pendiente es
+// para el pid que esta corriendo ahora mismo en esta CPU.
+int hay_interrupcion_para(uint32_t pid) {
+    int corresponde = 0;
+
+    pthread_mutex_lock(&estado_interrupcion.mutex);
+
+    if (estado_interrupcion.flag && estado_interrupcion.pid_objetivo == pid) {
+        corresponde = 1;
+        estado_interrupcion.flag = 0;
+    }
+
+    pthread_mutex_unlock(&estado_interrupcion.mutex);
+
+    return corresponde;
+}
 
 t_instruccion decode(char* linea) {
     t_instruccion inst;
@@ -67,13 +143,13 @@ t_instruccion decode(char* linea) {
 
     return inst;
 }
+
 void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
 
     if (strcmp(nombre, "PC") == 0) {
         if (size) *size = sizeof(cpu->PC);
         return &cpu->PC;
     }
-
     if (strcmp(nombre, "AX") == 0) {
         if (size) *size = sizeof(cpu->AX);
         return &cpu->AX;
@@ -90,7 +166,6 @@ void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
         if (size) *size = sizeof(cpu->DX);
         return &cpu->DX;
     }
-
     if (strcmp(nombre, "EAX") == 0) {
         if (size) *size = sizeof(cpu->EAX);
         return &cpu->EAX;
@@ -107,7 +182,6 @@ void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
         if (size) *size = sizeof(cpu->EDX);
         return &cpu->EDX;
     }
-
     if (strcmp(nombre, "SI") == 0) {
         if (size) *size = sizeof(cpu->SI);
         return &cpu->SI;
@@ -120,6 +194,7 @@ void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
     if (size) *size = 0;
     return NULL;
 }
+
 int fetch_instruccion(
     int fd_kernel_memory,
     uint32_t pid,
@@ -202,7 +277,7 @@ int leer_memoria(
 int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
                                     uint32_t tam_max_segmento, t_segmento* tabla,
                                     uint32_t cantidad, uint32_t* dir_fisica){
-    
+
     uint32_t nro_segmento = dir_logica / tam_max_segmento;
     uint32_t desplazamiento = dir_logica % tam_max_segmento;
 
@@ -220,178 +295,198 @@ int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
 
     return -1;
 }
-// FIX (bug #3): la funcion estaba definida con un solo parametro
-// (fd_interrupt) pero se la llamaba con dos (fd_scheduler, pid) en
-// ciclo_cpu(). Eso no compila. Se agrega el parametro pid; por ahora
-// no se usa dentro de la funcion (el chequeo sigue siendo solo sobre
-// el socket), pero queda disponible para el dia que el protocolo de
-// interrupcion necesite validar a que pid esta dirigida la interrupcion.
-int check_interrupt(int fd_interrupt, uint32_t pid) {
-    (void)pid; // todavia no se usa, ver comentario arriba
 
-    int flag;
-    int r = recv(fd_interrupt, &flag, sizeof(int), MSG_DONTWAIT);
-
-    if (r <= 0) return 0;
-
-    return flag == 1;
-}
+// Resultados posibles de ejecutar():
+//   0  -> instruccion normal, avanzar PC
+//   1  -> salto (PC ya fue modificado por la instruccion, no incrementar)
+//   2  -> syscall de IO. Se completan los parametros de salida segun tipo:
+//           - tipo_io_out: que IO es (STDIN/STDOUT/SLEEP)
+//           - parametro_io_out: cantidad (STDIN) o milisegundos (SLEEP)
+//           - tamanio_io_out / buffer_io_out: solo STDOUT (bytes leidos
+//             de memoria, listos para mandarle al modulo IO)
+//   3  -> MEM_ALLOC
+//   4  -> MEM_FREE
+//  -1  -> EXIT
+//  99  -> SEG_FAULT (se trata como EXIT con error, ver ciclo_cpu)
 int ejecutar(t_cpu* cpu, t_instruccion inst,
     int fd_memory_stick, t_segmento* tabla,
-    uint32_t cantidad_segmentos, uint32_t tam_max_segmento) {
-    
+    uint32_t cantidad_segmentos, uint32_t tam_max_segmento,
+    t_io_tipo* tipo_io_out, uint32_t* parametro_io_out,
+    uint32_t* tamanio_io_out, char* buffer_io_out) {
+
     if (strcmp(inst.opcode, "NOOP") == 0) {
         return 0;
     }
 
     if (strcmp(inst.opcode, "SET") == 0) {
 
-    size_t size;
-    void* reg = get_registro(cpu, inst.op1, &size);
+        size_t size;
+        void* reg = get_registro(cpu, inst.op1, &size);
 
-    if (reg != NULL) {
-        if (size == sizeof(uint8_t)) {
-            *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
-        } else {
-            *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
+        if (reg != NULL) {
+            if (size == sizeof(uint8_t)) {
+                *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
+            } else {
+                *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
+            }
         }
-    }
 
-    return 0;
-}
+        return 0;
+    }
 
     if (strcmp(inst.opcode, "SUM") == 0) {
 
-    size_t s1, s2;
-    void* r1 = get_registro(cpu, inst.op1, &s1);
-    void* r2 = get_registro(cpu, inst.op2, &s2);
+        size_t s1, s2;
+        void* r1 = get_registro(cpu, inst.op1, &s1);
+        void* r2 = get_registro(cpu, inst.op2, &s2);
 
-    if (r1 != NULL && r2 != NULL) {
+        if (r1 != NULL && r2 != NULL) {
 
-        uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
-        uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+            uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+            uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
 
-        uint32_t res = v1 + v2;
+            uint32_t res = v1 + v2;
 
-        if (s1 == 1)
-            *(uint8_t*)r1 = (uint8_t)res;
-        else
-            *(uint32_t*)r1 = res;
+            if (s1 == 1)
+                *(uint8_t*)r1 = (uint8_t)res;
+            else
+                *(uint32_t*)r1 = res;
+        }
+
+        return 0;
     }
-
-    return 0;
-}
 
     if (strcmp(inst.opcode, "SUB") == 0) {
 
-    size_t s1, s2;
-    void* r1 = get_registro(cpu, inst.op1, &s1);
-    void* r2 = get_registro(cpu, inst.op2, &s2);
+        size_t s1, s2;
+        void* r1 = get_registro(cpu, inst.op1, &s1);
+        void* r2 = get_registro(cpu, inst.op2, &s2);
 
-    if (r1 != NULL && r2 != NULL) {
+        if (r1 != NULL && r2 != NULL) {
 
-        uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
-        uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+            uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+            uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
 
-        uint32_t res = v1 - v2;
+            uint32_t res = v1 - v2;
 
-        if (s1 == 1)
-            *(uint8_t*)r1 = (uint8_t)res;
-        else
-            *(uint32_t*)r1 = res;
+            if (s1 == 1)
+                *(uint8_t*)r1 = (uint8_t)res;
+            else
+                *(uint32_t*)r1 = res;
+        }
+
+        return 0;
     }
-
-    return 0;
-}
 
     if (strcmp(inst.opcode, "JNZ") == 0) {
-    size_t size;
-    void* reg = get_registro(cpu, inst.op1, &size);
+        size_t size;
+        void* reg = get_registro(cpu, inst.op1, &size);
 
-    if (reg != NULL) {
-        uint32_t valor = 0;
+        if (reg != NULL) {
+            uint32_t valor = 0;
 
-        if (size == sizeof(uint8_t))
-            valor = *(uint8_t*)reg;
-        else
-            valor = *(uint32_t*)reg;
+            if (size == sizeof(uint8_t))
+                valor = *(uint8_t*)reg;
+            else
+                valor = *(uint32_t*)reg;
 
-        if (valor != 0) {
-            cpu->PC = atoi(inst.op2);
-            return 1;
+            if (valor != 0) {
+                cpu->PC = atoi(inst.op2);
+                return 1;
+            }
         }
+        return 0;
     }
-    return 0;
-}
 
     if (strcmp(inst.opcode, "WRITE_MEM") == 0) {
 
-    uint32_t direccion_logica = atoi(inst.op1);
-    uint32_t dir_fisica;
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t dir_fisica;
 
-    if (traducir_direccion(
-            direccion_logica,
-            sizeof(uint32_t),
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &dir_fisica) == -1) {
-        return 99;
+        if (traducir_direccion(
+                direccion_logica,
+                sizeof(uint32_t),
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica) == -1) {
+            return 99;
+        }
+
+        size_t size;
+        void* reg = get_registro(cpu, inst.op2, &size);
+
+        if (reg != NULL) {
+            escribir_memoria(fd_memory_stick, dir_fisica, reg, size);
+        }
+
+        return 0;
     }
-
-    size_t size;
-    void* reg = get_registro(cpu, inst.op2, &size);
-
-    if (reg != NULL) {
-        escribir_memoria(fd_memory_stick, dir_fisica, reg, size);
-    }
-
-    return 0;
-}
-    
 
     if (strcmp(inst.opcode, "READ_MEM") == 0) {
 
-    uint32_t direccion_logica = atoi(inst.op1);
-    uint32_t dir_fisica;
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t dir_fisica;
 
-    if (traducir_direccion(
-            direccion_logica,
-            sizeof(uint32_t),
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &dir_fisica) == -1) {
-        return 99;
+        if (traducir_direccion(
+                direccion_logica,
+                sizeof(uint32_t),
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica) == -1) {
+            return 99;
+        }
+
+        size_t size;
+        void* reg = get_registro(cpu, inst.op2, &size);
+
+        if (reg != NULL) {
+            leer_memoria(fd_memory_stick, dir_fisica, reg, size);
+        }
+
+        return 0;
     }
-
-    size_t size;
-    void* reg = get_registro(cpu, inst.op2, &size);
-
-    if (reg != NULL) {
-        leer_memoria(fd_memory_stick, dir_fisica, reg, size);
-    }
-
-    return 0;
-}
-
-    // FIX (bug #2): aca habia un bloque de codigo "huerfano" -- un
-    // resto de copy-paste que quedo fuera del if de READ_MEM, usando
-    // las variables `reg` y `dir_fisica` que ya habian dejado de existir
-    // (estaban declaradas dentro del bloque anterior, que cierra con
-    // `return 0; }` justo arriba). Eso no compila ("undeclared
-    // identifier"). Se elimina por completo: la logica de READ_MEM ya
-    // esta completa en el bloque de arriba.
 
     if (strcmp(inst.opcode, "STDOUT") == 0) {
+        // Convencion: STDOUT <direccion_logica> <tamanio>
+        // Se traduce y se lee de memoria ACA (no en el modulo IO), porque
+        // el modulo IO no tiene acceso a Memory Stick ni a la tabla de
+        // segmentos de este proceso.
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDOUT;
+
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t tamanio = atoi(inst.op2);
+        uint32_t dir_fisica;
+
+        if (traducir_direccion(direccion_logica, tamanio, tam_max_segmento,
+                tabla, cantidad_segmentos, &dir_fisica) == -1) {
+            return 99;
+        }
+
+        if (buffer_io_out && tamanio <= TAM_MAX_BUFFER_IO) {
+            if (leer_memoria(fd_memory_stick, dir_fisica, buffer_io_out, tamanio) != 0) {
+                return 99;
+            }
+        }
+
+        if (parametro_io_out) *parametro_io_out = tamanio;
+        if (tamanio_io_out) *tamanio_io_out = tamanio;
+
         return 2;
     }
 
     if (strcmp(inst.opcode, "STDIN") == 0) {
+        // Convencion: STDIN <cantidad>
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDIN;
+        if (parametro_io_out) *parametro_io_out = (uint32_t) atoi(inst.op1);
         return 2;
     }
 
     if (strcmp(inst.opcode, "SLEEP") == 0) {
+        // Convencion: SLEEP <milisegundos>
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_SLEEP;
+        if (parametro_io_out) *parametro_io_out = (uint32_t) atoi(inst.op1);
         return 2;
     }
 
@@ -401,142 +496,137 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
 
     if(strcmp(inst.opcode,"MOV_IN")==0){
 
-    // FIX (bug #1): get_registro() requiere 3 argumentos
-    // (cpu, nombre, &size). Faltaba el tercero, lo cual no compila.
-    // Ademas se castea correctamente el void* devuelto, y se usa el
-    // tamanio real del registro (puede ser de 1 byte como AX/BX/CX/DX)
-    // en vez de asumir siempre 4 bytes, para no leer/escribir mas
-    // memoria de la que el registro realmente ocupa.
-    size_t size_reg;
-    void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+        size_t size_reg;
+        void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
 
-    if (reg_datos == NULL) {
+        if (reg_datos == NULL) {
+            return 0;
+        }
+
+        uint32_t dir_fisica;
+
+        if(
+            traducir_direccion(
+                cpu->SI,
+                (uint32_t)size_reg,
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica
+            ) == -1
+        ){
+            return 99;
+        }
+
+        leer_memoria(
+            fd_memory_stick,
+            dir_fisica,
+            reg_datos,
+            (uint32_t)size_reg
+        );
+
         return 0;
     }
-
-    uint32_t dir_fisica;
-
-    if(
-        traducir_direccion(
-            cpu->SI,
-            (uint32_t)size_reg,
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &dir_fisica
-        ) == -1
-    ){
-        return 99; // SEG_FAULT
-    }
-
-    leer_memoria(
-        fd_memory_stick,
-        dir_fisica,
-        reg_datos,
-        (uint32_t)size_reg
-    );
-
-    return 0;
-}
 
     if(strcmp(inst.opcode,"MOV_OUT")==0){
 
-    // FIX (bug #1): mismo problema que en MOV_IN -- faltaba el tercer
-    // argumento de get_registro() y se asumia tamanio fijo de 4 bytes.
-    size_t size_reg;
-    void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+        size_t size_reg;
+        void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
 
-    if (reg_datos == NULL) {
+        if (reg_datos == NULL) {
+            return 0;
+        }
+
+        uint32_t dir_fisica;
+
+        if(
+            traducir_direccion(
+                cpu->DI,
+                (uint32_t)size_reg,
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica
+            ) == -1
+        ){
+            return 99;
+        }
+
+        escribir_memoria(
+            fd_memory_stick,
+            dir_fisica,
+            reg_datos,
+            (uint32_t)size_reg
+        );
+
         return 0;
     }
-
-    uint32_t dir_fisica;
-
-    if(
-        traducir_direccion(
-            cpu->DI,
-            (uint32_t)size_reg,
-            tam_max_segmento,
-            tabla,
-            cantidad_segmentos,
-            &dir_fisica
-        ) == -1
-    ){
-        return 99;
-    }
-
-    escribir_memoria(
-        fd_memory_stick,
-        dir_fisica,
-        reg_datos,
-        (uint32_t)size_reg
-    );
-
-    return 0;
-}
 
     if(strcmp(inst.opcode,"COPY_MEM")==0){
 
-    // FIX (bug #1): faltaba el tercer argumento de get_registro().
-    // Se usa el tamanio real del registro (en general sera EAX/ECX/etc,
-    // de 4 bytes) en vez de asumir que el puntero apunta a un uint32_t,
-    // ya que get_registro puede devolver punteros a registros de 1 byte.
-    size_t size_reg;
-    void* reg_tam = get_registro(cpu, inst.op1, &size_reg);
+        size_t size_reg;
+        void* reg_tam = get_registro(cpu, inst.op1, &size_reg);
 
-    if (reg_tam == NULL) {
+        if (reg_tam == NULL) {
+            return 0;
+        }
+
+        uint32_t tam = (size_reg == sizeof(uint8_t))
+            ? *(uint8_t*)reg_tam
+            : *(uint32_t*)reg_tam;
+
+        uint32_t origen;
+        uint32_t destino;
+
+        if(traducir_direccion(cpu->SI, tam,
+            tam_max_segmento, tabla,
+            cantidad_segmentos, &origen) == -1)
+            return 99;
+
+        if(traducir_direccion(cpu->DI, tam,
+            tam_max_segmento, tabla,
+            cantidad_segmentos, &destino) == -1)
+            return 99;
+
+        void* buffer = malloc(tam);
+        if(buffer == NULL) return 99;
+
+        if(leer_memoria(fd_memory_stick, origen, buffer, tam) != 0){
+            free(buffer);
+            return 99;
+        }
+
+        if(escribir_memoria(fd_memory_stick, destino, buffer, tam) != 0){
+            free(buffer);
+            return 99;
+        }
+
+        free(buffer);
         return 0;
     }
 
-    uint32_t tam = (size_reg == sizeof(uint8_t))
-        ? *(uint8_t*)reg_tam
-        : *(uint32_t*)reg_tam;
-
-    uint32_t origen;
-    uint32_t destino;
-
-    if(traducir_direccion(cpu->SI, tam,
-        tam_max_segmento, tabla,
-        cantidad_segmentos, &origen) == -1)
-        return 99;
-
-    if(traducir_direccion(cpu->DI, tam,
-        tam_max_segmento, tabla,
-        cantidad_segmentos, &destino) == -1)
-        return 99;
-
-    void* buffer = malloc(tam);
-    if(buffer == NULL) return 99;
-
-    if(leer_memoria(fd_memory_stick, origen, buffer, tam) != 0){
-        free(buffer);
-        return 99;
+    if(strcmp(inst.opcode,"MEM_ALLOC")==0){
+        return 3;
     }
 
-    if(escribir_memoria(fd_memory_stick, destino, buffer, tam) != 0){
-        free(buffer);
-        return 99;
+    if(strcmp(inst.opcode,"MEM_FREE")==0){
+        return 4;
     }
 
-    free(buffer);
     return 0;
 }
 
-    if(strcmp(inst.opcode,"MEM_ALLOC")==0){
-    return 3;
-}
+// Unico punto de salida hacia el Scheduler: SIEMPRE manda un t_cpu_return
+// completo, sin excepciones. Esto reemplaza tanto al viejo
+// devolver_pid_al_scheduler() (que mandaba solo un uint32_t) como a los
+// sends sueltos de t_cpu_return en los casos de error: todos confluyen aca.
+void retornar_al_scheduler(int fd_scheduler, uint32_t pid, t_motivo_retorno motivo) {
+    t_cpu_return ret;
+    ret.pid = pid;
+    ret.motivo = (uint32_t) motivo;
 
-    if(strcmp(inst.opcode,"MEM_FREE")==0){
-    return 4;
+    send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
 }
-
-return 0;
-}
-
-void devolver_pid_al_scheduler(int fd_scheduler, uint32_t pid) {
-    send(fd_scheduler, &pid, sizeof(uint32_t), 0);
-}
-
 
 int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
     t_segmento* tabla, uint32_t* cantidad, uint32_t* tam_max_segmento) {
@@ -548,7 +638,6 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
     recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
     if (estado != 0) return -1;
 
-    // Registros
     recv(fd_kernel_memory, &cpu->PC,  sizeof(uint32_t), MSG_WAITALL);
     recv(fd_kernel_memory, &cpu->AX,  sizeof(uint8_t),  MSG_WAITALL);
     recv(fd_kernel_memory, &cpu->BX,  sizeof(uint8_t),  MSG_WAITALL);
@@ -561,14 +650,8 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
     recv(fd_kernel_memory, &cpu->SI,  sizeof(uint32_t), MSG_WAITALL);
     recv(fd_kernel_memory, &cpu->DI,  sizeof(uint32_t), MSG_WAITALL);
 
-    // Tabla de segmentos
     recv(fd_kernel_memory, cantidad, sizeof(uint32_t), MSG_WAITALL);
 
-    // FIX (bug #8): se valida que la cantidad recibida no exceda el
-    // tamanio real del array tabla_segmentos[MAX_SEGMENTOS] declarado
-    // en ciclo_cpu(). Sin este chequeo, una cantidad mayor a 64 (por
-    // ejemplo, datos corruptos o un Kernel Memory con un limite distinto)
-    // provocaria un buffer overflow al escribir tabla[i] para i >= 64.
     if (*cantidad > MAX_SEGMENTOS) {
         printf(
             "ERROR: Kernel Memory informo %u segmentos, "
@@ -597,7 +680,6 @@ int guardar_contexto(
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
 
-    // Registros
     send(fd_kernel_memory, &cpu->PC,  sizeof(uint32_t), 0);
     send(fd_kernel_memory, &cpu->AX,  sizeof(uint8_t),  0);
     send(fd_kernel_memory, &cpu->BX,  sizeof(uint8_t),  0);
@@ -610,7 +692,6 @@ int guardar_contexto(
     send(fd_kernel_memory, &cpu->SI,  sizeof(uint32_t), 0);
     send(fd_kernel_memory, &cpu->DI,  sizeof(uint32_t), 0);
 
-    // Tabla de segmentos
     send(fd_kernel_memory, &cantidad, sizeof(uint32_t), 0);
     for (uint32_t i = 0; i < cantidad; i++) {
         send(fd_kernel_memory, &tabla[i].id,     sizeof(uint32_t), 0);
@@ -623,6 +704,29 @@ int guardar_contexto(
     return estado;
 }
 
+// Limpia cualquier interrupcion pendiente, sin importar a que pid
+// correspondia. Se llama al arrancar el ciclo de un proceso nuevo, para
+// evitar el siguiente escenario de carrera:
+//   1) El Scheduler decide expropiar al PID X (proceso lento en mandar
+//      la interrupcion, por la latencia normal de red/scheduling).
+//   2) Antes de que la interrupcion llegue, el proceso X ya termino por
+//      su cuenta (EXIT) y la CPU paso a ejecutar otro PID.
+//   3) Si mas adelante esa MISMA CPU vuelve a recibir el PID X (por
+//      ejemplo, X volvio de un BLOCK por IO), la interrupcion vieja
+//      seguiria marcada con pid_objetivo == X y seria consumida por
+//      error en el primer chequeo del nuevo ciclo, matando al proceso
+//      por una interrupcion que ya no correspondia a nada.
+// Limpiar el flag al arrancar cada ciclo elimina esta ventana: cualquier
+// interrupcion recibida ANTES de que el proceso actual empiece a correr
+// se descarta, porque por definicion ya no puede ser una orden valida
+// para este PID (el Scheduler solo interrumpe procesos que estan
+// EXEC en este momento, y recien ahora este PID está pasando a EXEC).
+void limpiar_interrupciones_pendientes(void) {
+    pthread_mutex_lock(&estado_interrupcion.mutex);
+    estado_interrupcion.flag = 0;
+    pthread_mutex_unlock(&estado_interrupcion.mutex);
+}
+
 void ciclo_cpu(
     int fd_scheduler,
     int fd_kernel_memory,
@@ -631,133 +735,147 @@ void ciclo_cpu(
     t_cpu cpu;
     memset(&cpu, 0, sizeof(t_cpu));
 
-    // FIX (bug #8): se usa la constante MAX_SEGMENTOS en vez del literal
-    // 64, para que el tamanio del array y la validacion en
-    // pedir_contexto() queden siempre sincronizados.
+    limpiar_interrupciones_pendientes();
+
     t_segmento tabla_segmentos[MAX_SEGMENTOS];
     uint32_t cantidad_segmentos = 0;
     uint32_t tam_max_segmento = 0;
 
     if (pedir_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, &cantidad_segmentos, &tam_max_segmento) == -1) {
-            printf("Error al obtener contexto del PID %u\n", pid);
-            t_cpu_return ret;
-ret.pid = pid;
-ret.motivo = -2;
-send(fd_scheduler, &ret, sizeof(ret), 0);
+        printf("Error al obtener contexto del PID %u\n", pid);
+        retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_CONTEXTO);
         return;
     }
 
     while (1) {
-        
+
+        // Chequeo de interrupcion ANTES de cada fetch: si llego mientras
+        // este proceso esperaba en la cola de READY o entre instrucciones,
+        // la atendemos ya mismo, sin ni siquiera buscar la proxima
+        // instruccion.
+        if (hay_interrupcion_para(pid)) {
+            printf("Proceso %u interrumpido (desalojo)\n", pid);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_INTERRUPTED);
+            return;
+        }
+
         char linea[MAX_LINE];
         memset(linea, 0, MAX_LINE);
 
         if (fetch_instruccion(fd_kernel_memory, pid, cpu.PC, linea) == -1) {
             printf("Error al obtener instruccion de Kernel Memory\n");
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            t_cpu_return ret;
-ret.pid = pid;
-ret.motivo = -3;
-
-send(fd_scheduler, &ret, sizeof(ret), 0);
-            break;
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_FETCH);
+            return;
         }
 
         printf("FETCH PID %u PC %u: %s\n", pid, cpu.PC, linea);
 
         t_instruccion inst = decode(linea);
-int resultado = ejecutar(
-    &cpu,
-    inst,
-    fd_memory_stick,
-    tabla_segmentos,
-    cantidad_segmentos,
-    tam_max_segmento
-);
+        t_io_tipo tipo_io = IO_TIPO_STDOUT; // default, solo se usa si resultado == 2
+        uint32_t parametro_io = 0;
+        uint32_t tamanio_io = 0;
+        char buffer_io[TAM_MAX_BUFFER_IO];
 
-// ================= CHECK INTERRUPT =================
-// FIX (bug #3): check_interrupt() ahora recibe pid como segundo
-// argumento, acorde a su nueva firma (ver definicion mas arriba).
-if (check_interrupt(fd_scheduler, pid)) {
+        int resultado = ejecutar(
+            &cpu,
+            inst,
+            fd_memory_stick,
+            tabla_segmentos,
+            cantidad_segmentos,
+            tam_max_segmento,
+            &tipo_io,
+            &parametro_io,
+            &tamanio_io,
+            buffer_io
+        );
 
-   guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-
-    t_cpu_return ret;
-    ret.pid = pid;
-    ret.motivo = -4; // interrupción
-
-    send(fd_scheduler, &ret, sizeof(ret), 0);
-
-    break;
-}
         if (resultado == -1) {
-            printf("Proceso %u finalizado\n", pid);
+            printf("Proceso %u finalizado (EXIT)\n", pid);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            devolver_pid_al_scheduler(
-                fd_scheduler,
-                pid
-            );
-
-            break;
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
+            return;
         }
-        
+
+        if (resultado == 99) {
+            // SEG_FAULT: se trata como fin anormal del proceso.
+            printf("Proceso %u finalizado por SEGMENTATION FAULT\n", pid);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
+            return;
+        }
 
         if (resultado == 2) {
-            printf("Syscall %s - devuelvo proceso al Kernel Scheduler\n", inst.opcode);
+            printf("Syscall %s - PID %u devuelto a Scheduler (BLOCK)\n", inst.opcode, pid);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            devolver_pid_al_scheduler(
-                fd_scheduler,
-                pid
-            );
 
-            break;
+            // El motivo BLOCK_IO va acompanado de un t_solicitud_io con
+            // todo lo que el Scheduler necesita para reenviarle el pedido
+            // al modulo IO correspondiente (ver protocolo_cpu.h). Para
+            // STDOUT, ademas, se manda el buffer de datos leido de
+            // memoria a continuacion del struct.
+            t_cpu_return ret;
+            ret.pid = pid;
+            ret.motivo = (uint32_t) MOTIVO_BLOCK_IO;
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_io solicitud;
+            solicitud.tipo = (uint32_t) tipo_io;
+            solicitud.parametro_numerico = parametro_io;
+            solicitud.tamanio_datos = (tipo_io == IO_TIPO_STDOUT) ? tamanio_io : 0;
+            send(fd_scheduler, &solicitud, sizeof(t_solicitud_io), 0);
+
+            if (tipo_io == IO_TIPO_STDOUT && tamanio_io > 0) {
+                send(fd_scheduler, buffer_io, tamanio_io, 0);
+            }
+
+            return;
         }
-        if(resultado == 3){
 
-        int32_t op = OP_CREAR_SEGMENTO;
+        if (resultado == 3) {
+            // MEM_ALLOC: se tramita contra Kernel Memory ANTES de avisarle
+            // al Scheduler (igual que en el original), y luego se devuelve
+            // el proceso para que vuelva a READY (no se bloquea).
+            int32_t op = OP_CREAR_SEGMENTO;
 
-        uint32_t id_segmento = atoi(inst.op1);
-        uint32_t tamanio = atoi(inst.op2);
+            uint32_t id_segmento = atoi(inst.op1);
+            uint32_t tamanio = atoi(inst.op2);
 
-        send(fd_kernel_memory,&op,sizeof(int32_t),0);
-        send(fd_kernel_memory,&pid,sizeof(uint32_t),0);
-        send(fd_kernel_memory,&id_segmento,sizeof(uint32_t),0);
-        send(fd_kernel_memory,&tamanio,sizeof(uint32_t),0);
+            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &id_segmento, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &tamanio, sizeof(uint32_t), 0);
 
-        int32_t estado;
-        recv(fd_kernel_memory,&estado,sizeof(int32_t),MSG_WAITALL);
+            int32_t estado;
+            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
 
-    guardar_contexto(fd_kernel_memory, pid,
-        &cpu, tabla_segmentos, cantidad_segmentos);
-    devolver_pid_al_scheduler(fd_scheduler,pid);
-    
-    break;
-    }
-
-        if(resultado == 4){
-
-          int32_t op = OP_ELIMINAR_SEGMENTO;
-
-         uint32_t segmento = atoi(inst.op1);
-
-         send(fd_kernel_memory,&op,sizeof(int32_t),0);
-         send(fd_kernel_memory,&pid,sizeof(uint32_t),0);
-         send(fd_kernel_memory,&segmento,sizeof(uint32_t),0);
-
-         int32_t estado;
-         recv(fd_kernel_memory,&estado,sizeof(int32_t),MSG_WAITALL);
-
-         guardar_contexto( fd_kernel_memory, pid, &cpu,
-                                     tabla_segmentos, cantidad_segmentos);
-
-          devolver_pid_al_scheduler(fd_scheduler,pid);
-
-         break;
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
+            return;
         }
-        
+
+        if (resultado == 4) {
+            int32_t op = OP_ELIMINAR_SEGMENTO;
+
+            uint32_t segmento = atoi(inst.op1);
+
+            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &segmento, sizeof(uint32_t), 0);
+
+            int32_t estado;
+            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_FREE);
+            return;
+        }
+
         if (resultado == 0) {
             cpu.PC++;
         }
+        // resultado == 1 (salto): PC ya fue seteado por la instruccion JNZ.
 
         usleep(500000);
     }
@@ -765,6 +883,8 @@ if (check_interrupt(fd_scheduler, pid)) {
 
 int main(int argc, char* argv[]) {
     saludar("cpu");
+
+    interrupcion_init();
 
     uint32_t id_cpu = 1;
 
@@ -833,6 +953,37 @@ int main(int argc, char* argv[]) {
 
     printf("CPU %u conectada a Memory Stick\n", id_cpu);
 
+    // Conexion al canal de interrupcion: socket dedicado y separado de
+    // fd_scheduler. El Scheduler es servidor en PUERTO_INTERRUPT, asi que
+    // esto debe conectarse DESPUES de que el Scheduler ya este escuchando
+    // ahi (igual orden de arranque que para los demas modulos).
+    int fd_interrupt = creaConex(
+        "127.0.0.1",
+        PUERTO_INTERRUPT
+    );
+
+    if (fd_interrupt == -1) {
+        printf("No pude conectar canal de interrupcion\n");
+        close(fd_scheduler);
+        close(fd_kernel_memory);
+        close(fd_memory_stick);
+        return EXIT_FAILURE;
+    }
+
+    // Le avisamos al Scheduler que id de CPU tiene este canal de
+    // interrupcion, para que sepa por cual de las conexiones de
+    // interrupcion mandar el desalojo cuando corresponda a esta CPU.
+    send(fd_interrupt, &id_cpu, sizeof(uint32_t), 0);
+
+    printf("CPU %u conectada a canal de interrupcion\n", id_cpu);
+
+    t_arg_hilo_interrupt* arg_hilo = malloc(sizeof(t_arg_hilo_interrupt));
+    arg_hilo->fd_interrupt = fd_interrupt;
+
+    pthread_t hilo_interrupt;
+    pthread_create(&hilo_interrupt, NULL, escuchar_interrupciones, arg_hilo);
+    pthread_detach(hilo_interrupt);
+
     while (1) {
         uint32_t pid;
 
@@ -863,6 +1014,7 @@ int main(int argc, char* argv[]) {
     close(fd_scheduler);
     close(fd_kernel_memory);
     close(fd_memory_stick);
+    close(fd_interrupt);
 
     return EXIT_SUCCESS;
 }

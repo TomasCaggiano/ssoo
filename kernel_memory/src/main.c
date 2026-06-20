@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <sys/socket.h>
 #include <commons/collections/list.h>
 
 #define MAX_LINE 128
@@ -69,11 +70,6 @@ uint32_t tam_max_segmento = 256;
 
 //================================================
 
-// Forward declaration: memory_stick_conectado se define mas abajo (cerca
-// del resto de las funciones de comunicacion con el Memory Stick), pero
-// mover_segmento_en_memory_stick (usada por compactar_memoria, que esta
-// definida antes en el archivo) la necesita. Se declara aca para que
-// compile sin tener que reordenar todo el archivo.
 int memory_stick_conectado(void);
 
 /*
@@ -114,10 +110,6 @@ char *obtener_instruccion(uint32_t pid, uint32_t pc)
     return strdup("EXIT");
 }
 
-/* Crea un nuevo contexto de ejecucion para un proceso.
-   Inicializa todos los registros en 0 (el proceso aun no ejecuto nada)
-   y crea una tabla de segmentos vacia (aun no tiene memoria asignada).
-   Devuelve un puntero al contexto creado. */
 t_contexto *contexto_crear(uint32_t pid, char *path)
 {
     t_contexto *ctx = malloc(sizeof(t_contexto));
@@ -125,7 +117,6 @@ t_contexto *contexto_crear(uint32_t pid, char *path)
     ctx->pid = pid;
     ctx->path = strdup(path);
 
-    // Registros todos en 0
     ctx->PC = 0;
     ctx->AX = 0;
     ctx->BX = 0;
@@ -138,15 +129,11 @@ t_contexto *contexto_crear(uint32_t pid, char *path)
     ctx->SI = 0;
     ctx->DI = 0;
 
-    // Tabla de segmentos vacía
     ctx->segmentos = list_create();
 
     return ctx;
 }
 
-/* Libera toda la memoria asociada a un contexto: path, segmentos y el
-   contexto en si. Antes no existia ninguna funcion equivalente y los
-   contextos nunca se liberaban (leak). */
 void destruir_contexto(t_contexto *ctx)
 {
     if (ctx == NULL)
@@ -176,8 +163,6 @@ void cargar_programa_en_memoria(uint32_t pid, char *path)
     if (!f)
     {
         perror("fopen");
-        // Antes: se hacia return dejando 'prog' (y su lista vacia) leakeado.
-        // Ahora liberamos todo lo que ya se alloco antes de salir.
         list_destroy(prog->instrucciones);
         free(prog);
         return;
@@ -198,16 +183,6 @@ void cargar_programa_en_memoria(uint32_t pid, char *path)
     pthread_mutex_unlock(&mutex_programas);
 }
 
-/* Busca y devuelve el contexto de ejecucion de un proceso dado su PID.
-
-   NOTA sobre la implementacion anterior: usaba una variable global
-   auxiliar (ctx_pid_buscado) para poder usar list_find (que solo acepta
-   funciones de comparacion de 1 parametro). Eso funciona porque el lock
-   de mutex_contextos se toma ANTES de tocar la variable global y se
-   libera DESPUES de terminar de usarla, asi que no hay race condition
-   real siempre y cuando nadie mas use ctx_pid_buscado en otro lado.
-   Se deja documentado por las dudas se agregue otro uso de esa variable
-   en el futuro y se rompa la invariante. */
 static uint32_t ctx_pid_buscado;
 
 bool mismo_pid_contexto(void *elemento)
@@ -256,29 +231,13 @@ t_hueco *worst_fit(uint32_t tamanio)
     return mejor;
 }
 
-/* Lee 'tamanio' bytes desde 'base_vieja' en el Memory Stick y los
-   escribe en 'base_nueva', usando el mismo protocolo OP_LEER_MEMORIA /
-   OP_ESCRIBIR_MEMORIA que ya usan reenviar_lectura_a_memory_stick y
-   reenviar_escritura_a_memory_stick. Devuelve true si la migracion fue
-   exitosa, false si el Memory Stick no esta conectado o algun paso
-   fallo (en cuyo caso NO se debe pisar seg->base, para no dejar la
-   tabla logica inconsistente con los datos fisicos).
-
-   IMPORTANTE: a diferencia de reenviar_lectura_a_memory_stick (que
-   reenvia el estado/datos directamente al cliente original), aca el
-   Kernel Memory es quien actua de "cliente" frente al Memory Stick:
-   le pide una lectura, guarda el resultado en un buffer propio, y
-   despues le pide una escritura con esos mismos bytes en la base
-   nueva. Todo esto pasa por fd_memory_stick, que es el socket que el
-   Memory Stick abrio hacia nosotros en el handshake inicial
-   (MODULO_MEMORIASTICK). */
 bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, uint32_t tamanio)
 {
     if (tamanio == 0)
-        return true; // nada que mover
+        return true;
 
     if (base_vieja == base_nueva)
-        return true; // ya esta en su lugar, no hace falta tocar el stick
+        return true;
 
     if (!memory_stick_conectado())
         return false;
@@ -292,7 +251,6 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
 
     pthread_mutex_lock(&mutex_memory_stick);
 
-    // 1) Pedimos lectura de 'tamanio' bytes desde la base vieja.
     operacion = OP_LEER_MEMORIA;
     send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
     send(fd_memory_stick, &base_vieja, sizeof(uint32_t), 0);
@@ -308,7 +266,6 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
 
     recv(fd_memory_stick, buffer, tamanio, MSG_WAITALL);
 
-    // 2) Escribimos esos mismos bytes en la base nueva.
     operacion = OP_ESCRIBIR_MEMORIA;
     send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
     send(fd_memory_stick, &base_nueva, sizeof(uint32_t), 0);
@@ -322,17 +279,6 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
     return estado == 0;
 }
 
-/* Compacta la memoria: recorre todos los segmentos de todos los
-   procesos y los reacomoda de forma contigua a partir de la base 0,
-   moviendo tambien los datos fisicos en el Memory Stick (no solo la
-   tabla logica) para que ambas cosas queden consistentes.
-
-   Si en algun momento falla la migracion fisica de un segmento
-   (por ejemplo porque el Memory Stick se desconecto a mitad de la
-   compactacion), se aborta el proceso completo SIN tocar mas nada:
-   ya migramos algunos segmentos a sus bases nuevas, asi que seguir
-   reordenando el resto sobre una base inconsistente seria peor que
-   frenar. Se loguea el error para que se note. */
 void compactar_memoria()
 {
     pthread_mutex_lock(&mutex_contextos);
@@ -394,13 +340,6 @@ bool hay_espacio_contiguo(uint32_t size)
     }
     return false;
 }
-
-// El Kernel Memory tiene que recibir el PID y el PC, y mandar la instrucción.
-
-/* Esta funcion se ejecuta en un hilo separado por cada cliente que se conecta.
-Puede atender tanto a la CPU como al Scheduler.
-Primero hace el handshake para saber que modulo se conecto,
-y despues entra en un loop recibiendo mensajes y respondiendo segun el tipo.*/
 
 int memory_stick_conectado(void)
 {
@@ -495,7 +434,6 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
 
 void enviar_contexto(int fd, t_contexto *ctx)
 {
-    // Registros
     send(fd, &ctx->PC, sizeof(uint32_t), 0);
     send(fd, &ctx->AX, sizeof(uint8_t), 0);
     send(fd, &ctx->BX, sizeof(uint8_t), 0);
@@ -508,7 +446,6 @@ void enviar_contexto(int fd, t_contexto *ctx)
     send(fd, &ctx->SI, sizeof(uint32_t), 0);
     send(fd, &ctx->DI, sizeof(uint32_t), 0);
 
-    // Tabla de segmentos
     uint32_t cantidad = list_size(ctx->segmentos);
     send(fd, &cantidad, sizeof(uint32_t), 0);
     send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
@@ -524,7 +461,6 @@ void enviar_contexto(int fd, t_contexto *ctx)
 
 void recibir_contexto(int fd, t_contexto *ctx)
 {
-    // Registros
     recv(fd, &ctx->PC, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->AX, sizeof(uint8_t), MSG_WAITALL);
     recv(fd, &ctx->BX, sizeof(uint8_t), MSG_WAITALL);
@@ -537,11 +473,9 @@ void recibir_contexto(int fd, t_contexto *ctx)
     recv(fd, &ctx->SI, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->DI, sizeof(uint32_t), MSG_WAITALL);
 
-    // Tabla de segmentos
     uint32_t cantidad;
     recv(fd, &cantidad, sizeof(uint32_t), MSG_WAITALL);
 
-    // Limpiamos la lista vieja
     list_clean_and_destroy_elements(ctx->segmentos, free);
 
     for (int i = 0; i < cantidad; i++)
@@ -564,14 +498,9 @@ t_hueco *seleccionar_hueco(uint32_t tamanio)
 
 void *atender_cliente_memory(void *arg)
 {
-    /* Recuperamos el file descriptor del cliente.
-    Lo casteamos de void* a int* y lo desreferenciamos para obtener el valor.
-    Liberamos la memoria porque fue reservada con malloc en el loop principal. */
-
     int fd = *(int *)arg;
     free(arg);
 
-    // Handshake: recibimos que modulo se conecto
     int32_t tipo_modulo;
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
 
@@ -590,14 +519,9 @@ void *atender_cliente_memory(void *arg)
         pthread_mutex_unlock(&mutex_memory_stick);
     }
 
-    // Respondemos OK para confirmar la conexion
-    // (antes esto se hacia DOS veces -una aca y otra mas abajo-, lo cual
-    // manda un OK de mas al cliente y desincroniza el protocolo si el
-    // otro lado solo espera un OK. Se deja un solo envio.)
     int32_t resultado_ok = 0;
     send(fd, &resultado_ok, sizeof(int32_t), 0);
 
-    // Si es el Memory Stick, despues del OK leemos su tamanio
     if (tipo_modulo == MODULO_MEMORIASTICK)
     {
         uint32_t tamanio_stick;
@@ -614,12 +538,8 @@ void *atender_cliente_memory(void *arg)
         printf("## Memory Stick de %u bytes Conectado - FD: %d\n", tamanio_stick, fd);
     }
 
-    // Loop principal: nos quedamos esperando mensajes del cliente.
-    // Cada mensaje empieza con un codigo de operacion que nos dice que tipo es.
     while (1)
     {
-        // Recibimos el codigo de operacion.
-        // Si recv devuelve 0 o negativo el cliente se desconecto, salimos.
         int32_t operacion;
         int r = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
         if (r <= 0)
@@ -627,9 +547,6 @@ void *atender_cliente_memory(void *arg)
 
         switch (operacion)
         {
-        /* La CPU pide una instruccion.
-        Recibe PID y PC, busca la instruccion en el archivo
-        y se la devuelve a la CPU.*/
         case OP_FETCH:
         {
             uint32_t pid, pc;
@@ -647,8 +564,6 @@ void *atender_cliente_memory(void *arg)
             }
             else
             {
-                // obtener_instruccion SIEMPRE devuelve memoria con strdup
-                // (incluso para "EXIT"), asi que siempre hay que liberarla.
                 char *instr = obtener_instruccion(pid, pc);
                 strncpy(respuesta, instr, MAX_LINE - 1);
                 free(instr);
@@ -659,13 +574,11 @@ void *atender_cliente_memory(void *arg)
             break;
         }
 
-        /* El Scheduler pregunta cuanto espacio libre hay. */
         case OP_ESPACIO_LIBRE:
         {
             uint32_t espacio_libre = 0;
 
             pthread_mutex_lock(&mutex_huecos);
-            // Sumamos el tamanio de todos los huecos libres
             for (int i = 0; i < list_size(huecos_libres); i++)
             {
                 t_hueco *hueco = list_get(huecos_libres, i);
@@ -679,6 +592,12 @@ void *atender_cliente_memory(void *arg)
         }
 
         // El Scheduler avisa que creo un proceso nuevo.
+        // CONTRATO (sin cambios respecto del original): el llamador manda
+        // pid (uint32_t) seguido de un buffer de EXACTAMENTE 256 bytes
+        // con el path. Esto coincide con lo que ahora manda
+        // avisar_proceso_creado() en kernel_scheduler/main.c. No se
+        // responde ningun estado: el Scheduler no espera recv() despues
+        // de mandar esta operacion.
         case OP_CREAR_PROCESO:
         {
             uint32_t pid;
@@ -686,7 +605,7 @@ void *atender_cliente_memory(void *arg)
 
             char path[256];
             recv(fd, path, 256, MSG_WAITALL);
-            path[255] = '\0'; // por seguridad, garantizamos terminador
+            path[255] = '\0';
 
             t_contexto *ctx = contexto_crear(pid, path);
             cargar_programa_en_memoria(pid, path);
@@ -699,14 +618,12 @@ void *atender_cliente_memory(void *arg)
             break;
         }
 
-        // La CPU quiere leer datos de memoria.
         case OP_LEER_MEMORIA:
         {
             reenviar_lectura_a_memory_stick(fd);
             break;
         }
 
-        // La CPU quiere escribir datos en memoria.
         case OP_ESCRIBIR_MEMORIA:
         {
             reenviar_escritura_a_memory_stick(fd);
@@ -760,12 +677,6 @@ void *atender_cliente_memory(void *arg)
             seg->base = hueco->base;
             seg->limite = tamanio;
 
-            // Antes este bloque de actualizar el hueco estaba duplicado
-            // (copiado y pegado dos veces seguidas). La segunda vez
-            // operaba sobre un puntero ya potencialmente liberado por la
-            // primera (use-after-free) y, si no, restaba 'tamanio' dos
-            // veces de hueco->tamanio, corrompiendo la contabilidad de
-            // memoria libre. Se deja una sola vez.
             hueco->base += tamanio;
             hueco->tamanio -= tamanio;
 
@@ -833,7 +744,6 @@ void *atender_cliente_memory(void *arg)
         }
     }
 
-    // Cuando el cliente se desconecta cerramos el socket
     close(fd);
     return NULL;
 }
@@ -856,7 +766,6 @@ int main(int argc, char *argv[])
 
     pthread_mutex_init(&mutex_memory_stick, NULL);
 
-    // Iniciamos el servidor en el puerto 4444
     int fd_escucha = inicServ("4444");
     if (fd_escucha == -1)
     {
@@ -864,7 +773,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // Loop principal: acepta conexiones y crea un hilo por cada una
     while (1)
     {
         int *fd_cliente = malloc(sizeof(int));

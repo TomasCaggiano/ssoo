@@ -115,9 +115,17 @@ void* atender_cliente_memory_stick(void* arg) {
         return NULL;
     }
 
-    int32_t ok = 0;
-    send(fd, &ok, sizeof(int32_t), 0);
-
+    // FIX: antes se mandaba el "ok" del handshake ANTES de leer el
+    // id_cpu (cuando tipo_modulo == MODULO_CPU). Eso desincroniza el
+    // protocolo: la CPU manda tipo_modulo, despues manda id_cpu, y
+    // recien despues espera la confirmacion. Si el server confirma
+    // antes de leer id_cpu, el "ok" llega bien, pero estos 4 bytes de
+    // id_cpu quedan flotando en el socket y van a ser leidos como si
+    // fueran el siguiente "operacion" del loop principal, rompiendo
+    // todo lo que sigue.
+    //
+    // Orden correcto: leer tipo_modulo -> (si es CPU) leer id_cpu ->
+    // recien ahi mandar el ok.
     if (tipo_modulo == MODULO_CPU) {
         uint32_t id_cpu;
 
@@ -128,6 +136,9 @@ void* atender_cliente_memory_stick(void* arg) {
 
         printf("## CPU %u Conectada\n", id_cpu);
     }
+
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
 
     while (1) {
         int32_t operacion;
@@ -183,7 +194,7 @@ int main(int argc, char* argv[]) {
     }
 
     memset(stick.memoria, 0, stick.tamanio);
-    
+
     int fd_kernel_memory = creaConex("127.0.0.1", PUERTO_KERNEL_MEMORY);
 
     if (fd_kernel_memory == -1) {
