@@ -1005,9 +1005,9 @@ int main(int argc, char* argv[]) {
     // reales de los pseudocodigos de prueba que uses. Antes esto no
     // existia y el path quedaba sin inicializar -> Kernel Memory no
     // tenia de donde leer el programa.
-    t_pcb* p0 = crear_pcb(0, "pruebas/proceso0.txt");
-    t_pcb* p1 = crear_pcb(1, "pruebas/proceso1.txt");
-    t_pcb* p2 = crear_pcb(2, "pruebas/proceso2.txt");
+    t_pcb* p0 = crear_pcb(0, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso0.psc");
+    t_pcb* p1 = crear_pcb(1, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso1.psc");
+    t_pcb* p2 = crear_pcb(2, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso2.psc");
 
     pthread_mutex_lock(&mutex_new);
     queue_push(cola_new, p0);
