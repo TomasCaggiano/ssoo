@@ -939,9 +939,13 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    handC(
+    int32_t modulo_cpu = MODULO_CPU;
+
+    send(
         fd_memory_stick,
-        MODULO_CPU
+        &modulo_cpu,
+        sizeof(int32_t),
+        0
     );
 
     send(
@@ -950,6 +954,23 @@ int main(int argc, char* argv[]) {
         sizeof(uint32_t),
         0
     );
+
+    int32_t result_memory_stick;
+
+    recv(
+        fd_memory_stick,
+        &result_memory_stick,
+        sizeof(int32_t),
+        MSG_WAITALL
+    );
+
+    if (result_memory_stick == 0) {
+        printf("Conexión exitosa\n");
+    } else {
+        printf("Error en conexión\n");
+    }
+
+    printf("CPU %u conectada a Memory Stick\n", id_cpu);
 
     printf("CPU %u conectada a Memory Stick\n", id_cpu);
 
