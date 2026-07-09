@@ -20,8 +20,12 @@ typedef struct {
 
 typedef struct {
     int fd;
-    t_memory_stick* stick;
-} t_cliente_stick;
+    uint32_t base;
+    uint32_t tamanio;
+} t_memory_stick;
+
+t_list* memory_sticks;
+pthread_mutex_t mutex_memory_sticks;
 
 int rango_valido(t_memory_stick* stick, uint32_t direccion, uint32_t tamanio) {
     if (tamanio == 0) return 0;
