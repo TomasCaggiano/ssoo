@@ -5,10 +5,6 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
 
-//#include "io.h"
-//#include "protocolo.h"
-
-
 tipo_io obtener_tipo(char* argumento) {
 
     if(strcmp(argumento, "STDIN") == 0)
@@ -26,14 +22,14 @@ tipo_io obtener_tipo(char* argumento) {
 
 int main(int argc, char* argv[]) {
 
-    if(argc < 3) {
+    if(argc < 2) {
         printf("Uso: ./io [STDIN|STDOUT|SLEEP]\n");
         return EXIT_FAILURE;
     }
 
     saludar("io");
 
-    tipo_io tipo = obtener_tipo(argv[2]);
+    tipo_io tipo = obtener_tipo(argv[1]);
 
     int fd_conexion = creaConex("127.0.0.1","4445");
 

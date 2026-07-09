@@ -7,6 +7,7 @@
 #include "connect.h"
 #include <pthread.h>
 #include <stdlib.h>
+#include <netdb.h>
 
 int creaConex(char* ip, char* puerto) {
     int err;

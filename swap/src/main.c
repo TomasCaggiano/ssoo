@@ -1,4 +1,6 @@
 #include <utils/hello.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <utils/connect.h>
 #include <commons/config.h>
 

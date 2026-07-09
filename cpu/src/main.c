@@ -6,17 +6,26 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/socket.h>
 
-// ================= CPU =================
+#include "protocolo_cpu.h"
+
+#define PUERTO_KERNEL_MEMORY "4444"
+#define PUERTO_SCHEDULER     "4446"
+#define PUERTO_MEMORY_STICK  "4447"
+
+#define MAX_LINE 128
+#define MAX_SEGMENTOS 64
+#define TAM_MAX_BUFFER_IO 1024
 
 typedef struct {
-
     uint32_t PC;
 
-    uint32_t AX;
-    uint32_t BX;
-    uint32_t CX;
-    uint32_t DX;
+    uint8_t AX;
+    uint8_t BX;
+    uint8_t CX;
+    uint8_t DX;
 
     uint32_t EAX;
     uint32_t EBX;
@@ -25,279 +34,882 @@ typedef struct {
 
     uint32_t SI;
     uint32_t DI;
-
 } t_cpu;
 
-// ================= INSTRUCCION =================
-
 typedef struct {
-
     char opcode[20];
     char op1[20];
     char op2[20];
-
+    char op3[20];
 } t_instruccion;
 
-// ================= INSTRUCCIONES =================
+typedef struct {
+    uint32_t id;
+    uint32_t base;
+    uint32_t limite;
+} t_segmento;
 
-char* instrucciones[] = {
+// ===================== Estado global de interrupcion =====================
+//
+// El hilo que escucha el socket de interrupcion (fd_interrupt) corre en
+// paralelo al hilo principal, que esta metido en el ciclo de ejecucion de
+// instrucciones (ciclo_cpu). Necesitan comunicarse de forma segura: el
+// hilo de interrupcion "marca" la bandera, el hilo principal la consulta
+// entre instruccion e instruccion (nunca a mitad de una, para no dejar
+// el contexto a medio guardar).
+typedef struct {
+    pthread_mutex_t mutex;
+    int flag;          // 1 si llego una interrupcion pendiente
+    uint32_t pid_objetivo;
+} t_estado_interrupcion;
 
-    "SET AX 5",
-    "SET BX 3",
-    "SUM AX BX",
-    "SUB AX BX",
-    "STDOUT AX",
-    "EXIT"
-};
+t_estado_interrupcion estado_interrupcion;
 
-int cantidad_instrucciones = 6;
+void interrupcion_init(void) {
+    pthread_mutex_init(&estado_interrupcion.mutex, NULL);
+    estado_interrupcion.flag = 0;
+    estado_interrupcion.pid_objetivo = 0;
+}
 
-// ================= PARSER =================
+// Hilo dedicado a escuchar el socket de interrupcion. Se queda bloqueado
+// en recv() (no hace falta polling): cuando el Scheduler decide desalojar
+// a esta CPU, manda un t_interrupcion y este hilo lo recibe y marca la
+// bandera para que el hilo principal la vea en su proximo chequeo.
+typedef struct {
+    int fd_interrupt;
+} t_arg_hilo_interrupt;
+
+void* escuchar_interrupciones(void* arg) {
+    t_arg_hilo_interrupt* a = (t_arg_hilo_interrupt*) arg;
+    int fd_interrupt = a->fd_interrupt;
+    free(a);
+
+    while (1) {
+        t_interrupcion msg;
+
+        int recibidos = recv(
+            fd_interrupt,
+            &msg,
+            sizeof(t_interrupcion),
+            MSG_WAITALL
+        );
+
+        if (recibidos <= 0) {
+            printf("Se perdio la conexion del canal de interrupcion\n");
+            break;
+        }
+
+        pthread_mutex_lock(&estado_interrupcion.mutex);
+        estado_interrupcion.flag = 1;
+        estado_interrupcion.pid_objetivo = msg.pid;
+        pthread_mutex_unlock(&estado_interrupcion.mutex);
+
+        printf("[INTERRUPT] Recibida interrupcion para PID %u\n", msg.pid);
+    }
+
+    return NULL;
+}
+
+// Consultado por el ciclo de ejecucion entre instruccion e instruccion.
+// Devuelve 1 (y limpia la bandera) solo si la interrupcion pendiente es
+// para el pid que esta corriendo ahora mismo en esta CPU.
+int hay_interrupcion_para(uint32_t pid) {
+    int corresponde = 0;
+
+    pthread_mutex_lock(&estado_interrupcion.mutex);
+
+    if (estado_interrupcion.flag && estado_interrupcion.pid_objetivo == pid) {
+        corresponde = 1;
+        estado_interrupcion.flag = 0;
+    }
+
+    pthread_mutex_unlock(&estado_interrupcion.mutex);
+
+    return corresponde;
+}
 
 t_instruccion decode(char* linea) {
-
-    t_instruccion inst = {0};
+    t_instruccion inst;
+    memset(&inst, 0, sizeof(t_instruccion));
 
     sscanf(
         linea,
-        "%s %s %s",
+        "%s %s %s %s",
         inst.opcode,
         inst.op1,
-        inst.op2
+        inst.op2,
+        inst.op3
     );
 
     return inst;
 }
 
-// ================= REGISTROS =================
+void* get_registro(t_cpu* cpu, char* nombre, size_t* size) {
 
-uint32_t* get_registro(
-    t_cpu* cpu,
-    char* nombre
-) {
-
-    if(strcmp(nombre, "AX") == 0)
-        return &cpu->AX;
-
-    if(strcmp(nombre, "BX") == 0)
-        return &cpu->BX;
-
-    if(strcmp(nombre, "CX") == 0)
-        return &cpu->CX;
-
-    if(strcmp(nombre, "DX") == 0)
-        return &cpu->DX;
-
-    if(strcmp(nombre, "EAX") == 0)
-        return &cpu->EAX;
-
-    if(strcmp(nombre, "EBX") == 0)
-        return &cpu->EBX;
-
-    if(strcmp(nombre, "ECX") == 0)
-        return &cpu->ECX;
-
-    if(strcmp(nombre, "EDX") == 0)
-        return &cpu->EDX;
-
-    if(strcmp(nombre, "PC") == 0)
+    if (strcmp(nombre, "PC") == 0) {
+        if (size) *size = sizeof(cpu->PC);
         return &cpu->PC;
+    }
+    if (strcmp(nombre, "AX") == 0) {
+        if (size) *size = sizeof(cpu->AX);
+        return &cpu->AX;
+    }
+    if (strcmp(nombre, "BX") == 0) {
+        if (size) *size = sizeof(cpu->BX);
+        return &cpu->BX;
+    }
+    if (strcmp(nombre, "CX") == 0) {
+        if (size) *size = sizeof(cpu->CX);
+        return &cpu->CX;
+    }
+    if (strcmp(nombre, "DX") == 0) {
+        if (size) *size = sizeof(cpu->DX);
+        return &cpu->DX;
+    }
+    if (strcmp(nombre, "EAX") == 0) {
+        if (size) *size = sizeof(cpu->EAX);
+        return &cpu->EAX;
+    }
+    if (strcmp(nombre, "EBX") == 0) {
+        if (size) *size = sizeof(cpu->EBX);
+        return &cpu->EBX;
+    }
+    if (strcmp(nombre, "ECX") == 0) {
+        if (size) *size = sizeof(cpu->ECX);
+        return &cpu->ECX;
+    }
+    if (strcmp(nombre, "EDX") == 0) {
+        if (size) *size = sizeof(cpu->EDX);
+        return &cpu->EDX;
+    }
+    if (strcmp(nombre, "SI") == 0) {
+        if (size) *size = sizeof(cpu->SI);
+        return &cpu->SI;
+    }
+    if (strcmp(nombre, "DI") == 0) {
+        if (size) *size = sizeof(cpu->DI);
+        return &cpu->DI;
+    }
 
+    if (size) *size = 0;
     return NULL;
 }
 
-// ================= FETCH =================
-
-char* fetch(uint32_t pc) {
-
-    if(pc >= cantidad_instrucciones) {
-
-        return "EXIT";
-    }
-
-    return instrucciones[pc];
-}
-
-// ================= EXECUTE =================
-
-int ejecutar(
-    t_cpu* cpu,
-    t_instruccion inst
+int fetch_instruccion(
+    int fd_kernel_memory,
+    uint32_t pid,
+    uint32_t pc,
+    char* buffer
 ) {
+    int32_t operacion = OP_FETCH;
 
-    if(strcmp(inst.opcode, "NOOP") == 0) {
+    send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
+    send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &pc, sizeof(uint32_t), 0);
 
-        return 0;
-    }
+    int recibidos = recv(
+        fd_kernel_memory,
+        buffer,
+        MAX_LINE,
+        MSG_WAITALL
+    );
 
-    if(strcmp(inst.opcode, "SET") == 0) {
-
-        uint32_t* reg =
-            get_registro(cpu, inst.op1);
-
-        if(reg != NULL) {
-
-            *reg = atoi(inst.op2);
-        }
-
-        return 0;
-    }
-
-    if(strcmp(inst.opcode, "SUM") == 0) {
-
-        uint32_t* r1 =
-            get_registro(cpu, inst.op1);
-
-        uint32_t* r2 =
-            get_registro(cpu, inst.op2);
-
-        if(r1 != NULL && r2 != NULL) {
-
-            *r1 += *r2;
-        }
-
-        return 0;
-    }
-
-    if(strcmp(inst.opcode, "SUB") == 0) {
-
-        uint32_t* r1 =
-            get_registro(cpu, inst.op1);
-
-        uint32_t* r2 =
-            get_registro(cpu, inst.op2);
-
-        if(r1 != NULL && r2 != NULL) {
-
-            *r1 -= *r2;
-        }
-
-        return 0;
-    }
-
-    if(strcmp(inst.opcode, "JNZ") == 0) {
-
-        uint32_t* reg =
-            get_registro(cpu, inst.op1);
-
-        if(reg != NULL && *reg != 0) {
-
-            cpu->PC = atoi(inst.op2);
-
-            return 1;
-        }
-
-        return 0;
-    }
-
-    if(strcmp(inst.opcode, "EXIT") == 0) {
-
+    if (recibidos <= 0) {
         return -1;
     }
 
-    if(
-        strcmp(inst.opcode, "STDOUT") == 0 ||
-        strcmp(inst.opcode, "STDIN") == 0 ||
-        strcmp(inst.opcode, "SLEEP") == 0
-    ) {
+    buffer[MAX_LINE - 1] = '\0';
 
-        return 2;
+    return 0;
+}
+
+int escribir_memoria(
+    int fd_memory_stick,
+    uint32_t direccion_fisica,
+    void* datos,
+    uint32_t tamanio
+) {
+    int32_t operacion = OP_ESCRIBIR_MEMORIA;
+    int32_t estado;
+
+    send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
+    send(fd_memory_stick, &direccion_fisica, sizeof(uint32_t), 0);
+    send(fd_memory_stick, &tamanio, sizeof(uint32_t), 0);
+    send(fd_memory_stick, datos, tamanio, 0);
+
+    if (recv(fd_memory_stick, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    return estado;
+}
+
+int leer_memoria(
+    int fd_memory_stick,
+    uint32_t direccion_fisica,
+    void* destino,
+    uint32_t tamanio
+) {
+    int32_t operacion = OP_LEER_MEMORIA;
+    int32_t estado;
+
+    send(fd_memory_stick, &operacion, sizeof(int32_t), 0);
+    send(fd_memory_stick, &direccion_fisica, sizeof(uint32_t), 0);
+    send(fd_memory_stick, &tamanio, sizeof(uint32_t), 0);
+
+    if (recv(fd_memory_stick, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (estado != 0) {
+        return estado;
+    }
+
+    if (recv(fd_memory_stick, destino, tamanio, MSG_WAITALL) <= 0) {
+        return -1;
     }
 
     return 0;
 }
 
-// ================= CICLO CPU =================
+// ================= MMU =================
+
+int traducir_direccion(uint32_t dir_logica, uint32_t tamanio,
+                                    uint32_t tam_max_segmento, t_segmento* tabla,
+                                    uint32_t cantidad, uint32_t* dir_fisica){
+
+    uint32_t nro_segmento = dir_logica / tam_max_segmento;
+    uint32_t desplazamiento = dir_logica % tam_max_segmento;
+
+    for(uint32_t i=0;i<cantidad;i++){
+        if(tabla[i].id == nro_segmento){
+
+            if(desplazamiento + tamanio > tabla[i].limite){
+                return -1; // SEG_FAULT
+            }
+
+            *dir_fisica = tabla[i].base + desplazamiento;
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+// Resultados posibles de ejecutar():
+//   0  -> instruccion normal, avanzar PC
+//   1  -> salto (PC ya fue modificado por la instruccion, no incrementar)
+//   2  -> syscall de IO. Se completan los parametros de salida segun tipo:
+//           - tipo_io_out: que IO es (STDIN/STDOUT/SLEEP)
+//           - parametro_io_out: cantidad (STDIN) o milisegundos (SLEEP)
+//           - tamanio_io_out / buffer_io_out: solo STDOUT (bytes leidos
+//             de memoria, listos para mandarle al modulo IO)
+//   3  -> MEM_ALLOC
+//   4  -> MEM_FREE
+//  -1  -> EXIT
+//  99  -> SEG_FAULT (se trata como EXIT con error, ver ciclo_cpu)
+int ejecutar(t_cpu* cpu, t_instruccion inst,
+    int fd_memory_stick, t_segmento* tabla,
+    uint32_t cantidad_segmentos, uint32_t tam_max_segmento,
+    t_io_tipo* tipo_io_out, uint32_t* parametro_io_out,
+    uint32_t* tamanio_io_out, char* buffer_io_out) {
+
+    if (strcmp(inst.opcode, "NOOP") == 0) {
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "SET") == 0) {
+
+        size_t size;
+        void* reg = get_registro(cpu, inst.op1, &size);
+
+        if (reg != NULL) {
+            if (size == sizeof(uint8_t)) {
+                *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
+            } else {
+                *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
+            }
+        }
+
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "SUM") == 0) {
+
+        size_t s1, s2;
+        void* r1 = get_registro(cpu, inst.op1, &s1);
+        void* r2 = get_registro(cpu, inst.op2, &s2);
+
+        if (r1 != NULL && r2 != NULL) {
+
+            uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+            uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+
+            uint32_t res = v1 + v2;
+
+            if (s1 == 1)
+                *(uint8_t*)r1 = (uint8_t)res;
+            else
+                *(uint32_t*)r1 = res;
+        }
+
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "SUB") == 0) {
+
+        size_t s1, s2;
+        void* r1 = get_registro(cpu, inst.op1, &s1);
+        void* r2 = get_registro(cpu, inst.op2, &s2);
+
+        if (r1 != NULL && r2 != NULL) {
+
+            uint32_t v1 = (s1 == 1) ? *(uint8_t*)r1 : *(uint32_t*)r1;
+            uint32_t v2 = (s2 == 1) ? *(uint8_t*)r2 : *(uint32_t*)r2;
+
+            uint32_t res = v1 - v2;
+
+            if (s1 == 1)
+                *(uint8_t*)r1 = (uint8_t)res;
+            else
+                *(uint32_t*)r1 = res;
+        }
+
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "JNZ") == 0) {
+        size_t size;
+        void* reg = get_registro(cpu, inst.op1, &size);
+
+        if (reg != NULL) {
+            uint32_t valor = 0;
+
+            if (size == sizeof(uint8_t))
+                valor = *(uint8_t*)reg;
+            else
+                valor = *(uint32_t*)reg;
+
+            if (valor != 0) {
+                cpu->PC = atoi(inst.op2);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "WRITE_MEM") == 0) {
+
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t dir_fisica;
+
+        if (traducir_direccion(
+                direccion_logica,
+                sizeof(uint32_t),
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica) == -1) {
+            return 99;
+        }
+
+        size_t size;
+        void* reg = get_registro(cpu, inst.op2, &size);
+
+        if (reg != NULL) {
+            escribir_memoria(fd_memory_stick, dir_fisica, reg, size);
+        }
+
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "READ_MEM") == 0) {
+
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t dir_fisica;
+
+        if (traducir_direccion(
+                direccion_logica,
+                sizeof(uint32_t),
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica) == -1) {
+            return 99;
+        }
+
+        size_t size;
+        void* reg = get_registro(cpu, inst.op2, &size);
+
+        if (reg != NULL) {
+            leer_memoria(fd_memory_stick, dir_fisica, reg, size);
+        }
+
+        return 0;
+    }
+
+    if (strcmp(inst.opcode, "STDOUT") == 0) {
+        // Convencion: STDOUT <direccion_logica> <tamanio>
+        // Se traduce y se lee de memoria ACA (no en el modulo IO), porque
+        // el modulo IO no tiene acceso a Memory Stick ni a la tabla de
+        // segmentos de este proceso.
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDOUT;
+
+        uint32_t direccion_logica = atoi(inst.op1);
+        uint32_t tamanio = atoi(inst.op2);
+        uint32_t dir_fisica;
+
+        if (traducir_direccion(direccion_logica, tamanio, tam_max_segmento,
+                tabla, cantidad_segmentos, &dir_fisica) == -1) {
+            return 99;
+        }
+
+        if (buffer_io_out && tamanio <= TAM_MAX_BUFFER_IO) {
+            if (leer_memoria(fd_memory_stick, dir_fisica, buffer_io_out, tamanio) != 0) {
+                return 99;
+            }
+        }
+
+        if (parametro_io_out) *parametro_io_out = tamanio;
+        if (tamanio_io_out) *tamanio_io_out = tamanio;
+
+        return 2;
+    }
+
+    if (strcmp(inst.opcode, "STDIN") == 0) {
+        // Convencion: STDIN <cantidad>
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDIN;
+        if (parametro_io_out) *parametro_io_out = (uint32_t) atoi(inst.op1);
+        return 2;
+    }
+
+    if (strcmp(inst.opcode, "SLEEP") == 0) {
+        // Convencion: SLEEP <milisegundos>
+        if (tipo_io_out) *tipo_io_out = IO_TIPO_SLEEP;
+        if (parametro_io_out) *parametro_io_out = (uint32_t) atoi(inst.op1);
+        return 2;
+    }
+
+    if (strcmp(inst.opcode, "EXIT") == 0) {
+        return -1;
+    }
+
+    if(strcmp(inst.opcode,"MOV_IN")==0){
+
+        size_t size_reg;
+        void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+
+        if (reg_datos == NULL) {
+            return 0;
+        }
+
+        uint32_t dir_fisica;
+
+        if(
+            traducir_direccion(
+                cpu->SI,
+                (uint32_t)size_reg,
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica
+            ) == -1
+        ){
+            return 99;
+        }
+
+        leer_memoria(
+            fd_memory_stick,
+            dir_fisica,
+            reg_datos,
+            (uint32_t)size_reg
+        );
+
+        return 0;
+    }
+
+    if(strcmp(inst.opcode,"MOV_OUT")==0){
+
+        size_t size_reg;
+        void* reg_datos = get_registro(cpu, inst.op1, &size_reg);
+
+        if (reg_datos == NULL) {
+            return 0;
+        }
+
+        uint32_t dir_fisica;
+
+        if(
+            traducir_direccion(
+                cpu->DI,
+                (uint32_t)size_reg,
+                tam_max_segmento,
+                tabla,
+                cantidad_segmentos,
+                &dir_fisica
+            ) == -1
+        ){
+            return 99;
+        }
+
+        escribir_memoria(
+            fd_memory_stick,
+            dir_fisica,
+            reg_datos,
+            (uint32_t)size_reg
+        );
+
+        return 0;
+    }
+
+    if(strcmp(inst.opcode,"COPY_MEM")==0){
+
+        size_t size_reg;
+        void* reg_tam = get_registro(cpu, inst.op1, &size_reg);
+
+        if (reg_tam == NULL) {
+            return 0;
+        }
+
+        uint32_t tam = (size_reg == sizeof(uint8_t))
+            ? *(uint8_t*)reg_tam
+            : *(uint32_t*)reg_tam;
+
+        uint32_t origen;
+        uint32_t destino;
+
+        if(traducir_direccion(cpu->SI, tam,
+            tam_max_segmento, tabla,
+            cantidad_segmentos, &origen) == -1)
+            return 99;
+
+        if(traducir_direccion(cpu->DI, tam,
+            tam_max_segmento, tabla,
+            cantidad_segmentos, &destino) == -1)
+            return 99;
+
+        void* buffer = malloc(tam);
+        if(buffer == NULL) return 99;
+
+        if(leer_memoria(fd_memory_stick, origen, buffer, tam) != 0){
+            free(buffer);
+            return 99;
+        }
+
+        if(escribir_memoria(fd_memory_stick, destino, buffer, tam) != 0){
+            free(buffer);
+            return 99;
+        }
+
+        free(buffer);
+        return 0;
+    }
+
+    if(strcmp(inst.opcode,"MEM_ALLOC")==0){
+        return 3;
+    }
+
+    if(strcmp(inst.opcode,"MEM_FREE")==0){
+        return 4;
+    }
+
+    return 0;
+}
+
+// Unico punto de salida hacia el Scheduler: SIEMPRE manda un t_cpu_return
+// completo, sin excepciones. Esto reemplaza tanto al viejo
+// devolver_pid_al_scheduler() (que mandaba solo un uint32_t) como a los
+// sends sueltos de t_cpu_return en los casos de error: todos confluyen aca.
+void retornar_al_scheduler(int fd_scheduler, uint32_t pid, t_motivo_retorno motivo) {
+    t_cpu_return ret;
+    ret.pid = pid;
+    ret.motivo = (uint32_t) motivo;
+
+    send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+}
+
+int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
+    t_segmento* tabla, uint32_t* cantidad, uint32_t* tam_max_segmento) {
+    int32_t operacion = OP_OBTENER_CONTEXTO;
+    send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
+    send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+
+    int32_t estado;
+    recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+    if (estado != 0) return -1;
+
+    recv(fd_kernel_memory, &cpu->PC,  sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->AX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->BX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->CX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->DX,  sizeof(uint8_t),  MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->EAX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->EBX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->ECX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->EDX, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->SI,  sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &cpu->DI,  sizeof(uint32_t), MSG_WAITALL);
+
+    recv(fd_kernel_memory, cantidad, sizeof(uint32_t), MSG_WAITALL);
+
+    if (*cantidad > MAX_SEGMENTOS) {
+        printf(
+            "ERROR: Kernel Memory informo %u segmentos, "
+            "supera el maximo soportado (%d). Truncando.\n",
+            *cantidad, MAX_SEGMENTOS
+        );
+        *cantidad = MAX_SEGMENTOS;
+    }
+
+    for (uint32_t i = 0; i < *cantidad; i++) {
+        recv(fd_kernel_memory, &tabla[i].id,     sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &tabla[i].base,   sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &tabla[i].limite, sizeof(uint32_t), MSG_WAITALL);
+    }
+    recv(fd_kernel_memory, tam_max_segmento, sizeof(uint32_t), MSG_WAITALL);
+    return 0;
+}
+
+int guardar_contexto(
+    int fd_kernel_memory,
+    uint32_t pid,
+    t_cpu* cpu,
+    t_segmento* tabla,
+    uint32_t cantidad) {
+    int32_t operacion = OP_GUARDAR_CONTEXTO;
+
+    printf("CPU: OP_GUARDAR_CONTEXTO = %d\n", OP_GUARDAR_CONTEXTO);
+    printf("CPU: enviando operacion = %d\n", operacion);
+
+    send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
+    send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+
+    send(fd_kernel_memory, &cpu->PC,  sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->AX,  sizeof(uint8_t),  0);
+    send(fd_kernel_memory, &cpu->BX,  sizeof(uint8_t),  0);
+    send(fd_kernel_memory, &cpu->CX,  sizeof(uint8_t),  0);
+    send(fd_kernel_memory, &cpu->DX,  sizeof(uint8_t),  0);
+    send(fd_kernel_memory, &cpu->EAX, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->EBX, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->ECX, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->EDX, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->SI,  sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &cpu->DI,  sizeof(uint32_t), 0);
+
+    send(fd_kernel_memory, &cantidad, sizeof(uint32_t), 0);
+    for (uint32_t i = 0; i < cantidad; i++) {
+        send(fd_kernel_memory, &tabla[i].id,     sizeof(uint32_t), 0);
+        send(fd_kernel_memory, &tabla[i].base,   sizeof(uint32_t), 0);
+        send(fd_kernel_memory, &tabla[i].limite, sizeof(uint32_t), 0);
+    }
+
+    int32_t estado;
+    recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+    return estado;
+}
+
+// Limpia cualquier interrupcion pendiente, sin importar a que pid
+// correspondia. Se llama al arrancar el ciclo de un proceso nuevo, para
+// evitar el siguiente escenario de carrera:
+//   1) El Scheduler decide expropiar al PID X (proceso lento en mandar
+//      la interrupcion, por la latencia normal de red/scheduling).
+//   2) Antes de que la interrupcion llegue, el proceso X ya termino por
+//      su cuenta (EXIT) y la CPU paso a ejecutar otro PID.
+//   3) Si mas adelante esa MISMA CPU vuelve a recibir el PID X (por
+//      ejemplo, X volvio de un BLOCK por IO), la interrupcion vieja
+//      seguiria marcada con pid_objetivo == X y seria consumida por
+//      error en el primer chequeo del nuevo ciclo, matando al proceso
+//      por una interrupcion que ya no correspondia a nada.
+// Limpiar el flag al arrancar cada ciclo elimina esta ventana: cualquier
+// interrupcion recibida ANTES de que el proceso actual empiece a correr
+// se descarta, porque por definicion ya no puede ser una orden valida
+// para este PID (el Scheduler solo interrumpe procesos que estan
+// EXEC en este momento, y recien ahora este PID está pasando a EXEC).
+void limpiar_interrupciones_pendientes(void) {
+    pthread_mutex_lock(&estado_interrupcion.mutex);
+    estado_interrupcion.flag = 0;
+    pthread_mutex_unlock(&estado_interrupcion.mutex);
+}
 
 void ciclo_cpu(
     int fd_scheduler,
-    uint32_t pid
-) {
+    int fd_kernel_memory,
+    int fd_memory_stick,
+    uint32_t pid) {
+    t_cpu cpu;
+    memset(&cpu, 0, sizeof(t_cpu));
 
-    t_cpu cpu = {0};
+    limpiar_interrupciones_pendientes();
 
-    cpu.PC = 0;
+    t_segmento tabla_segmentos[MAX_SEGMENTOS];
+    uint32_t cantidad_segmentos = 0;
+    uint32_t tam_max_segmento = 0;
 
-    while(1) {
+    if (pedir_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, &cantidad_segmentos, &tam_max_segmento) == -1) {
+        printf("Error al obtener contexto del PID %u\n", pid);
+        retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_CONTEXTO);
+        return;
+    }
 
-        char* linea =
-            fetch(cpu.PC);
+    while (1) {
 
-        printf(
-            "FETCH: %s\n",
-            linea
+        // Chequeo de interrupcion ANTES de cada fetch: si llego mientras
+        // este proceso esperaba en la cola de READY o entre instrucciones,
+        // la atendemos ya mismo, sin ni siquiera buscar la proxima
+        // instruccion.
+        if (hay_interrupcion_para(pid)) {
+            printf("Proceso %u interrumpido (desalojo)\n", pid);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_INTERRUPTED);
+            return;
+        }
+
+        char linea[MAX_LINE];
+        memset(linea, 0, MAX_LINE);
+
+        if (fetch_instruccion(fd_kernel_memory, pid, cpu.PC, linea) == -1) {
+            printf("Error al obtener instruccion de Kernel Memory\n");
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_FETCH);
+            return;
+        }
+
+        printf("FETCH PID %u PC %u: %s\n", pid, cpu.PC, linea);
+
+        t_instruccion inst = decode(linea);
+        t_io_tipo tipo_io = IO_TIPO_STDOUT; // default, solo se usa si resultado == 2
+        uint32_t parametro_io = 0;
+        uint32_t tamanio_io = 0;
+        char buffer_io[TAM_MAX_BUFFER_IO];
+
+        int resultado = ejecutar(
+            &cpu,
+            inst,
+            fd_memory_stick,
+            tabla_segmentos,
+            cantidad_segmentos,
+            tam_max_segmento,
+            &tipo_io,
+            &parametro_io,
+            &tamanio_io,
+            buffer_io
         );
 
-        t_instruccion inst =
-            decode(linea);
-
-        int res =
-            ejecutar(&cpu, inst);
-
-        if(res == -1) {
-
-            printf(
-                "Proceso %d finalizado\n",
-                pid
-            );
-
-            send(
-                fd_scheduler,
-                &pid,
-                sizeof(uint32_t),
-                0
-            );
-
-            break;
+        if (resultado == -1) {
+            printf("Proceso %u finalizado (EXIT)\n", pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
+            return;
         }
 
-        if(res == 2) {
-
-            printf(
-                "Syscall -> devuelvo al Kernel\n"
-            );
-
-            send(
-                fd_scheduler,
-                &pid,
-                sizeof(uint32_t),
-                0
-            );
-
-            break;
+        if (resultado == 99) {
+            // SEG_FAULT: se trata como fin anormal del proceso.
+            printf("Proceso %u finalizado por SEGMENTATION FAULT\n", pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
+            return;
         }
 
-        if(res == 0) {
+        if (resultado == 2) {
+            printf("Syscall %s - PID %u devuelto a Scheduler (BLOCK)\n", inst.opcode, pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
 
+            // El motivo BLOCK_IO va acompanado de un t_solicitud_io con
+            // todo lo que el Scheduler necesita para reenviarle el pedido
+            // al modulo IO correspondiente (ver protocolo_cpu.h). Para
+            // STDOUT, ademas, se manda el buffer de datos leido de
+            // memoria a continuacion del struct.
+            t_cpu_return ret;
+            ret.pid = pid;
+            ret.motivo = (uint32_t) MOTIVO_BLOCK_IO;
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_io solicitud;
+            solicitud.tipo = (uint32_t) tipo_io;
+            solicitud.parametro_numerico = parametro_io;
+            solicitud.tamanio_datos = (tipo_io == IO_TIPO_STDOUT) ? tamanio_io : 0;
+            send(fd_scheduler, &solicitud, sizeof(t_solicitud_io), 0);
+
+            if (tipo_io == IO_TIPO_STDOUT && tamanio_io > 0) {
+                send(fd_scheduler, buffer_io, tamanio_io, 0);
+            }
+
+            return;
+        }
+
+        if (resultado == 3) {
+            cpu.PC++;
+            // MEM_ALLOC: se tramita contra Kernel Memory ANTES de avisarle
+            // al Scheduler (igual que en el original), y luego se devuelve
+            // el proceso para que vuelva a READY (no se bloquea).
+            int32_t op = OP_CREAR_SEGMENTO;
+
+            uint32_t id_segmento = atoi(inst.op1);
+            uint32_t tamanio = atoi(inst.op2);
+
+            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &id_segmento, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &tamanio, sizeof(uint32_t), 0);
+
+            int32_t estado;
+            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
+            return;
+        }
+
+        if (resultado == 4) {
+            cpu.PC++;
+            int32_t op = OP_ELIMINAR_SEGMENTO;
+
+            uint32_t segmento = atoi(inst.op1);
+
+            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+            send(fd_kernel_memory, &segmento, sizeof(uint32_t), 0);
+
+            int32_t estado;
+            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+
+            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_FREE);
+            return;
+        }
+
+        if (resultado == 0) {
             cpu.PC++;
         }
+        // resultado == 1 (salto): PC ya fue seteado por la instruccion JNZ.
 
         usleep(500000);
     }
 }
 
-// ================= MAIN =================
-
 int main(int argc, char* argv[]) {
-
     saludar("cpu");
 
-    int fd_scheduler =
-        creaConex(
-            "127.0.0.1",
-            "4446"
-        );
-    int fd_memory_stick = creaConex("127.0.0.1", "4447");
-    handC(fd_memory_stick, MODULO_CPU);
+    interrupcion_init();
+
     uint32_t id_cpu = 1;
-    send(fd_memory_stick, &id_cpu, sizeof(uint32_t), 0);
-    
-    if(fd_scheduler == -1) {
 
-        printf(
-            "No pude conectar Scheduler\n"
-        );
+    if (argc >= 2) {
+        id_cpu = atoi(argv[1]);
+    }
 
+    int fd_scheduler = creaConex(
+        "127.0.0.1",
+        PUERTO_SCHEDULER
+    );
+
+    if (fd_scheduler == -1) {
+        printf("No pude conectar Scheduler\n");
         return EXIT_FAILURE;
     }
 
@@ -306,40 +918,135 @@ int main(int argc, char* argv[]) {
         MODULO_CPU
     );
 
-    printf(
-        "CPU conectada a Scheduler\n"
+    printf("CPU conectada a Scheduler\n");
+
+    int fd_kernel_memory = creaConex(
+        "127.0.0.1",
+        PUERTO_KERNEL_MEMORY
     );
 
-    while(1) {
+    if (fd_kernel_memory == -1) {
+        printf("No pude conectar Kernel Memory\n");
+        close(fd_scheduler);
+        return EXIT_FAILURE;
+    }
 
+    handC(
+        fd_kernel_memory,
+        MODULO_CPU
+    );
+
+    printf("CPU conectada a Kernel Memory\n");
+
+    int fd_memory_stick = creaConex(
+        "127.0.0.1",
+        PUERTO_MEMORY_STICK
+    );
+
+    if (fd_memory_stick == -1) {
+        printf("No pude conectar Memory Stick\n");
+        close(fd_scheduler);
+        close(fd_kernel_memory);
+        return EXIT_FAILURE;
+    }
+
+    int32_t modulo_cpu = MODULO_CPU;
+
+    send(
+        fd_memory_stick,
+        &modulo_cpu,
+        sizeof(int32_t),
+        0
+    );
+
+    send(
+        fd_memory_stick,
+        &id_cpu,
+        sizeof(uint32_t),
+        0
+    );
+
+    int32_t result_memory_stick;
+
+    recv(
+        fd_memory_stick,
+        &result_memory_stick,
+        sizeof(int32_t),
+        MSG_WAITALL
+    );
+
+    if (result_memory_stick == 0) {
+        printf("Conexión exitosa\n");
+    } else {
+        printf("Error en conexión\n");
+    }
+
+    printf("CPU %u conectada a Memory Stick\n", id_cpu);
+
+    printf("CPU %u conectada a Memory Stick\n", id_cpu);
+
+    // Conexion al canal de interrupcion: socket dedicado y separado de
+    // fd_scheduler. El Scheduler es servidor en PUERTO_INTERRUPT, asi que
+    // esto debe conectarse DESPUES de que el Scheduler ya este escuchando
+    // ahi (igual orden de arranque que para los demas modulos).
+    int fd_interrupt = creaConex(
+        "127.0.0.1",
+        PUERTO_INTERRUPT
+    );
+
+    if (fd_interrupt == -1) {
+        printf("No pude conectar canal de interrupcion\n");
+        close(fd_scheduler);
+        close(fd_kernel_memory);
+        close(fd_memory_stick);
+        return EXIT_FAILURE;
+    }
+
+    // Le avisamos al Scheduler que id de CPU tiene este canal de
+    // interrupcion, para que sepa por cual de las conexiones de
+    // interrupcion mandar el desalojo cuando corresponda a esta CPU.
+    send(fd_interrupt, &id_cpu, sizeof(uint32_t), 0);
+
+    printf("CPU %u conectada a canal de interrupcion\n", id_cpu);
+
+    t_arg_hilo_interrupt* arg_hilo = malloc(sizeof(t_arg_hilo_interrupt));
+    arg_hilo->fd_interrupt = fd_interrupt;
+
+    pthread_t hilo_interrupt;
+    pthread_create(&hilo_interrupt, NULL, escuchar_interrupciones, arg_hilo);
+    pthread_detach(hilo_interrupt);
+
+    while (1) {
         uint32_t pid;
 
-        printf(
-            "Esperando PID...\n"
+        printf("Esperando PID...\n");
+
+        int recibidos = recv(
+            fd_scheduler,
+            &pid,
+            sizeof(uint32_t),
+            MSG_WAITALL
         );
 
-        if(
-            recv(
-                fd_scheduler,
-                &pid,
-                sizeof(uint32_t),
-                MSG_WAITALL
-            ) <= 0
-        ) {
-
+        if (recibidos <= 0) {
+            printf("Scheduler desconectado\n");
             break;
         }
 
-        printf(
-            "Recibi PID: %d\n",
-            pid
-        );
+        printf("Recibi PID: %u\n", pid);
 
         ciclo_cpu(
             fd_scheduler,
+            fd_kernel_memory,
+            fd_memory_stick,
             pid
         );
     }
 
-    return 0;
+    close(fd_scheduler);
+    close(fd_kernel_memory);
+    close(fd_memory_stick);
+    close(fd_interrupt);
+
+    return EXIT_SUCCESS;
 }
