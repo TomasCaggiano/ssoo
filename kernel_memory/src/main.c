@@ -34,6 +34,11 @@ typedef struct
     uint32_t tamanio;
 } t_hueco;
 
+typedef struct {
+    int fd;
+    uint32_t base;
+    uint32_t tamanio;
+} t_memory_stick;
 typedef struct
 {
     uint32_t pid;
@@ -58,7 +63,10 @@ pthread_mutex_t mutex_contextos;
 t_list *huecos_libres;
 pthread_mutex_t mutex_huecos;
 
-char *algoritmo_asignacion = "BEST"; // o "WORST"
+t_list *memory_sticks;
+pthread_mutex_t mutex_memory_sticks;
+
+char *algoritmo_asignacion = "BEST"; // O "WORST"
 
 int fd_swap = -1;
 int swap_block_size = 0;
@@ -337,11 +345,24 @@ void compactar_memoria()
 
     list_clean_and_destroy_elements(huecos_libres, free);
 
-    if (nueva_base < tam_max_segmento)
+    /* Calcular memoria total de todos los Memory Sticks */
+    uint32_t memoria_total = 0;
+
+    pthread_mutex_lock(&mutex_memory_sticks);
+
+    for (int i = 0; i < list_size(memory_sticks); i++)
+    {
+        t_memory_stick *stick = list_get(memory_sticks, i);
+        memoria_total += stick->tamanio;
+    }
+
+    pthread_mutex_unlock(&mutex_memory_sticks);
+
+    if (nueva_base < memoria_total)
     {
         t_hueco *h = malloc(sizeof(t_hueco));
         h->base = nueva_base;
-        h->tamanio = tam_max_segmento - nueva_base;
+        h->tamanio = memoria_total - nueva_base;
         list_add(huecos_libres, h);
     }
 
@@ -389,53 +410,226 @@ void enviar_error(int fd)
     send(fd, &error, sizeof(int32_t), 0);
 }
 
-void reenviar_escritura_a_memory_stick(int fd_cliente) {
+void reenviar_lectura_a_memory_stick(int fd_cliente)
+{
     uint32_t pid, direccion, tamanio;
+
     recv(fd_cliente, &pid, sizeof(uint32_t), MSG_WAITALL);
     recv(fd_cliente, &direccion, sizeof(uint32_t), MSG_WAITALL);
     recv(fd_cliente, &tamanio, sizeof(uint32_t), MSG_WAITALL);
 
-    void* buffer = malloc(tamanio);
-    recv(fd_cliente, buffer, tamanio, MSG_WAITALL);
-
-    if (!memory_stick_conectado()) {
-        free(buffer);
+    if (!memory_stick_conectado())
+    {
         enviar_error(fd_cliente);
         return;
     }
+
+    int32_t estado = 0;
+
+    send(fd_cliente, &estado, sizeof(int32_t), 0);
+
+    void *buffer_total = malloc(tamanio);
+
+    uint32_t direccion_actual = direccion;
+    uint32_t bytes_restantes = tamanio;
+    uint32_t offset = 0;
 
     pthread_mutex_lock(&mutex_memory_sticks);
 
-    t_memory_stick* stick = NULL;
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        t_memory_stick* s = list_get(memory_sticks, i);
-        if (direccion >= s->base && direccion < s->base + s->tamanio) {
-            stick = s;
-            break;
+    while (bytes_restantes > 0)
+    {
+        t_memory_stick *stick = NULL;
+
+        for (int i = 0; i < list_size(memory_sticks); i++)
+        {
+            t_memory_stick *s = list_get(memory_sticks, i);
+
+            if (direccion_actual >= s->base &&
+                direccion_actual < s->base + s->tamanio)
+            {
+                stick = s;
+                break;
+            }
         }
+
+        if (stick == NULL)
+        {
+            pthread_mutex_unlock(&mutex_memory_sticks);
+
+            free(buffer_total);
+
+            estado = -1;
+            send(fd_cliente, &estado, sizeof(int32_t), 0);
+            return;
+        }
+
+        uint32_t dir_local = direccion_actual - stick->base;
+
+        uint32_t disponibles = stick->tamanio - dir_local;
+
+        uint32_t bytes_a_leer =
+            (bytes_restantes < disponibles)
+                ? bytes_restantes
+                : disponibles;
+
+        int32_t op = OP_LEER_MEMORIA;
+
+        send(stick->fd, &op, sizeof(int32_t), 0);
+        send(stick->fd, &dir_local, sizeof(uint32_t), 0);
+        send(stick->fd, &bytes_a_leer, sizeof(uint32_t), 0);
+
+        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+
+        if (estado != 0)
+        {
+            pthread_mutex_unlock(&mutex_memory_sticks);
+
+            free(buffer_total);
+
+            send(fd_cliente, &estado, sizeof(int32_t), 0);
+            return;
+        }
+
+        recv(stick->fd,
+             (char *)buffer_total + offset,
+             bytes_a_leer,
+             MSG_WAITALL);
+
+        direccion_actual += bytes_a_leer;
+        offset += bytes_a_leer;
+        bytes_restantes -= bytes_a_leer;
     }
-
-    if (stick == NULL) {
-        pthread_mutex_unlock(&mutex_memory_sticks);
-        free(buffer);
-        enviar_error(fd_cliente);
-        return;
-    }
-
-    uint32_t dir_local = direccion - stick->base;
-    int32_t operacion = OP_ESCRIBIR_MEMORIA;
-    int32_t estado;
-
-    send(stick->fd, &operacion, sizeof(int32_t), 0);
-    send(stick->fd, &dir_local, sizeof(uint32_t), 0);
-    send(stick->fd, &tamanio, sizeof(uint32_t), 0);
-    send(stick->fd, buffer, tamanio, 0);
-    recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
 
     pthread_mutex_unlock(&mutex_memory_sticks);
 
-    send(fd_cliente, &estado, sizeof(int32_t), 0);
-    printf("## PID: %u - Escritura - Dir. Fisica: %u - Tamaño: %u\n", pid, direccion, tamanio);
+    send(fd_cliente, buffer_total, tamanio, 0);
+
+    printf("## PID: %u - Lectura - Dir. Fisica: %u - Tamaño: %u\n",
+           pid,
+           direccion,
+           tamanio);
+
+    free(buffer_total);
+}
+
+void reenviar_escritura_a_memory_stick(int fd_cliente)
+{
+    uint32_t pid;
+    uint32_t direccion;
+    uint32_t tamanio;
+
+
+    recv(fd_cliente,&pid,sizeof(uint32_t),MSG_WAITALL);
+    recv(fd_cliente,&direccion,sizeof(uint32_t),MSG_WAITALL);
+    recv(fd_cliente,&tamanio,sizeof(uint32_t),MSG_WAITALL);
+
+
+    void *buffer = malloc(tamanio);
+
+    recv(fd_cliente, buffer, tamanio, MSG_WAITALL);
+
+
+
+    uint32_t direccion_actual = direccion;
+    uint32_t bytes_restantes = tamanio;
+    uint32_t offset = 0;
+
+
+    int32_t estado = 0;
+
+
+
+    pthread_mutex_lock(&mutex_memory_sticks);
+
+
+
+    while(bytes_restantes > 0)
+    {
+
+        t_memory_stick *stick = NULL;
+
+
+        for(int i=0;i<list_size(memory_sticks);i++)
+        {
+            t_memory_stick *s = list_get(memory_sticks,i);
+
+
+            if(direccion_actual >= s->base &&
+               direccion_actual < s->base+s->tamanio)
+            {
+                stick = s;
+                break;
+            }
+        }
+
+
+        if(stick == NULL)
+        {
+            estado=-1;
+            break;
+        }
+
+
+
+        uint32_t dir_local =
+            direccion_actual - stick->base;
+
+
+
+        uint32_t disponibles =
+            stick->tamanio-dir_local;
+
+
+
+        uint32_t escribir =
+            bytes_restantes < disponibles ?
+            bytes_restantes :
+            disponibles;
+
+
+
+        int32_t op = OP_ESCRIBIR_MEMORIA;
+
+
+        send(stick->fd,
+             &op,
+             sizeof(int32_t),
+             0);
+
+
+        send(stick->fd,
+             &dir_local,
+             sizeof(uint32_t),
+             0);
+
+
+        send(stick->fd,
+             &escribir,
+             sizeof(uint32_t),
+             0);
+
+        send(stick->fd,buffer+offset, escribir, 0);
+
+
+
+        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+
+        if(estado!=0)
+            break;
+
+
+
+        direccion_actual += escribir;
+        offset += escribir;
+        bytes_restantes -= escribir;
+
+    }
+
+    pthread_mutex_unlock(&mutex_memory_sticks);
+    send(fd_cliente, &estado, sizeof(int32_t),0);
+
+    printf("## PID: %u - Escritura - Dir. Fisica: %u - Tamaño: %u\n",pid,direccion,tamanio);
+
     free(buffer);
 }
 
@@ -844,28 +1038,37 @@ int main(int argc, char *argv[])
 {
     saludar("kernel_memory");
 
+    // Listas globales
     contextos = list_create();
-    memory_sticks = list_create();
-    pthread_mutex_init(&mutex_memory_sticks, NULL);
     programas = list_create();
-    pthread_mutex_init(&mutex_programas, NULL);
-    pthread_mutex_init(&mutex_contextos, NULL);
-
+    memory_sticks = list_create();
     huecos_libres = list_create();
+
+
+    // Mutex
+    pthread_mutex_init(&mutex_contextos, NULL);
+    pthread_mutex_init(&mutex_programas, NULL);
+    pthread_mutex_init(&mutex_memory_sticks, NULL);
     pthread_mutex_init(&mutex_huecos, NULL);
 
-    pthread_mutex_init(&mutex_memory_stick, NULL);
 
+    // Servidor Kernel Memory
     int fd_escucha = inicServ("4444");
+
     if (fd_escucha == -1)
     {
         printf("Error iniciando servidor\n");
-        return 1;
+        return EXIT_FAILURE;
     }
+
+
+    printf("Kernel Memory escuchando en puerto 4444\n");
+
 
     while (1)
     {
         int *fd_cliente = malloc(sizeof(int));
+
         *fd_cliente = accept(fd_escucha, NULL, NULL);
 
         if (*fd_cliente == -1)
@@ -875,10 +1078,22 @@ int main(int argc, char *argv[])
             continue;
         }
 
+
         pthread_t hilo;
-        pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente);
+
+        if (pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente) != 0)
+        {
+            perror("pthread_create");
+            close(*fd_cliente);
+            free(fd_cliente);
+            continue;
+        }
+
         pthread_detach(hilo);
     }
 
-    return 0;
+
+    close(fd_escucha);
+
+    return EXIT_SUCCESS;
 }

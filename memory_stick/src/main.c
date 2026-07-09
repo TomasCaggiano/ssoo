@@ -10,7 +10,6 @@
 #include <sys/socket.h>
 
 #define PUERTO_KERNEL_MEMORY "4444"
-#define PUERTO_MEMORY_STICK  "4447"
 
 typedef struct {
     void* memoria;
@@ -20,12 +19,8 @@ typedef struct {
 
 typedef struct {
     int fd;
-    uint32_t base;
-    uint32_t tamanio;
-} t_memory_stick;
-
-t_list* memory_sticks;
-pthread_mutex_t mutex_memory_sticks;
+    t_memory_stick* stick;
+} t_cliente_stick;
 
 int rango_valido(t_memory_stick* stick, uint32_t direccion, uint32_t tamanio) {
     if (tamanio == 0) return 0;
@@ -164,7 +159,7 @@ void* atender_cliente_memory_stick(void* arg) {
 int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
-    if (argc < 2) {
+    if (argc < 3) {
         printf("Uso: %s <tamanio_memoria>\n", argv[0]);
         return EXIT_FAILURE;
     }
@@ -205,7 +200,7 @@ int main(int argc, char* argv[]) {
 
     printf("## Conectado a Kernel Memory\n");
 
-    int fd_escucha = inicServ(PUERTO_MEMORY_STICK);
+    int fd_escucha = inicServ(argv[2]);
 
     if (fd_escucha == -1) {
         free(stick.memoria);
