@@ -797,6 +797,7 @@ void ciclo_cpu(
 
         if (resultado == -1) {
             printf("Proceso %u finalizado (EXIT)\n", pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
             return;
@@ -805,6 +806,7 @@ void ciclo_cpu(
         if (resultado == 99) {
             // SEG_FAULT: se trata como fin anormal del proceso.
             printf("Proceso %u finalizado por SEGMENTATION FAULT\n", pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
             return;
@@ -812,6 +814,7 @@ void ciclo_cpu(
 
         if (resultado == 2) {
             printf("Syscall %s - PID %u devuelto a Scheduler (BLOCK)\n", inst.opcode, pid);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
 
             // El motivo BLOCK_IO va acompanado de un t_solicitud_io con
@@ -838,6 +841,7 @@ void ciclo_cpu(
         }
 
         if (resultado == 3) {
+            cpu.PC++;
             // MEM_ALLOC: se tramita contra Kernel Memory ANTES de avisarle
             // al Scheduler (igual que en el original), y luego se devuelve
             // el proceso para que vuelva a READY (no se bloquea).
@@ -853,6 +857,7 @@ void ciclo_cpu(
 
             int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
@@ -860,6 +865,7 @@ void ciclo_cpu(
         }
 
         if (resultado == 4) {
+            cpu.PC++;
             int32_t op = OP_ELIMINAR_SEGMENTO;
 
             uint32_t segmento = atoi(inst.op1);
@@ -870,6 +876,7 @@ void ciclo_cpu(
 
             int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_FREE);

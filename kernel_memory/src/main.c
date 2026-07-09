@@ -709,15 +709,15 @@ void *atender_cliente_memory(void *arg)
         {
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+        printf("MEMORY: OP_OBTENER_CONTEXTO PID=%u\n", pid);
 
-            t_contexto *ctx = contexto_buscar(pid);
+        t_contexto *ctx = contexto_buscar(pid);
 
-            if (ctx == NULL)
-            {
-                int32_t error = -1;
-                send(fd, &error, sizeof(int32_t), 0);
-                break;
-            }
+        if (ctx == NULL) {
+        printf("MEMORY: CONTEXTO NO ENCONTRADO\n");
+        } else {
+        printf("MEMORY: CONTEXTO ENCONTRADO PC=%u\n", ctx->PC);
+        }
 
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
@@ -725,9 +725,11 @@ void *atender_cliente_memory(void *arg)
             enviar_contexto(fd, ctx);
             break;
         }
-
+        
         case OP_GUARDAR_CONTEXTO:
         {
+        printf("MEMORY: entrando a OP_GUARDAR_CONTEXTO\n");
+
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
             t_contexto *ctx = contexto_buscar(pid);
@@ -740,6 +742,7 @@ void *atender_cliente_memory(void *arg)
             }
 
             recibir_contexto(fd, ctx);
+            printf("MEMORY: Contexto actualizado. PC=%u\n",ctx->PC);
             break;
         }
 

@@ -194,6 +194,11 @@ int main(int argc, char* argv[]) {
 
     handC(fd_kernel_memory, MODULO_MEMORIASTICK);
 
+
+    send(fd_kernel_memory, &stick.tamanio, sizeof(uint32_t), 0);
+
+    printf("Memory Stick: tamaño enviado = %u\n", stick.tamanio);
+
     printf("## Conectado a Kernel Memory\n");
 
     int fd_escucha = inicServ(PUERTO_MEMORY_STICK);

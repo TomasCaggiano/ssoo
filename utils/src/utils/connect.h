@@ -11,7 +11,6 @@ typedef enum {
 }t_modulo;
 
 typedef enum {
-    OP_PRUEBA = 0,
     OP_FETCH = 1,
     OP_ESPACIO_LIBRE = 2,  
     OP_CREAR_PROCESO = 3,  
@@ -21,6 +20,9 @@ typedef enum {
     OP_OBTENER_CONTEXTO = 7,
     OP_GUARDAR_CONTEXTO = 8,
     OP_ELIMINAR_SEGMENTO = 9,
+    OP_INFO_SWAP = 10,
+    OP_LEER_SWAP = 11,
+    OP_ESCRIBIR_SWAP = 12
 } t_operacion;
 
 
