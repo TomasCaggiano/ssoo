@@ -677,6 +677,10 @@ int guardar_contexto(
     t_segmento* tabla,
     uint32_t cantidad) {
     int32_t operacion = OP_GUARDAR_CONTEXTO;
+
+    printf("CPU: OP_GUARDAR_CONTEXTO = %d\n", OP_GUARDAR_CONTEXTO);
+    printf("CPU: enviando operacion = %d\n", operacion);
+
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
 

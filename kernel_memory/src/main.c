@@ -448,15 +448,17 @@ void enviar_contexto(int fd, t_contexto *ctx)
 
     uint32_t cantidad = list_size(ctx->segmentos);
     send(fd, &cantidad, sizeof(uint32_t), 0);
-    send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
 
     for (int i = 0; i < cantidad; i++)
     {
         t_segmento *seg = list_get(ctx->segmentos, i);
+
         send(fd, &seg->id, sizeof(uint32_t), 0);
         send(fd, &seg->base, sizeof(uint32_t), 0);
         send(fd, &seg->limite, sizeof(uint32_t), 0);
-    }
+}
+
+    send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
 }
 
 void recibir_contexto(int fd, t_contexto *ctx)
@@ -486,6 +488,8 @@ void recibir_contexto(int fd, t_contexto *ctx)
         recv(fd, &seg->limite, sizeof(uint32_t), MSG_WAITALL);
         list_add(ctx->segmentos, seg);
     }
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
 }
 
 t_hueco *seleccionar_hueco(uint32_t tamanio)
@@ -544,6 +548,8 @@ void *atender_cliente_memory(void *arg)
         int r = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
         if (r <= 0)
             break;
+
+        printf("MEMORY: operacion recibida = %d\n", operacion);
 
         switch (operacion)
         {
@@ -724,7 +730,6 @@ void *atender_cliente_memory(void *arg)
         {
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-
             t_contexto *ctx = contexto_buscar(pid);
 
             if (ctx == NULL)

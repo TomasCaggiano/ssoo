@@ -11,6 +11,7 @@ typedef enum {
 }t_modulo;
 
 typedef enum {
+    OP_PRUEBA = 0,
     OP_FETCH = 1,
     OP_ESPACIO_LIBRE = 2,  
     OP_CREAR_PROCESO = 3,  
