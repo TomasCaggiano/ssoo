@@ -199,8 +199,6 @@ int main(int argc, char* argv[]) {
 
     printf("## Conectado a Kernel Memory\n");
 
-    send(fd_kernel_memory, &stick.tamanio, sizeof(uint32_t), 0);
-
 uint32_t puerto_asignado;
 
 if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {

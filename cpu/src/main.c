@@ -476,9 +476,9 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         }
 
         size_t size;
-        void* reg = get_registro(cpu, inst.op2, &size);
+        void* reg_datos = get_registro(cpu, inst.op2, &size);
 
-        if (reg != NULL) {
+        if (reg_datos != NULL) {
             leer_memoria_cpu(dir_fisica, reg_datos, size);
         }
 
@@ -504,7 +504,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         void* reg = get_registro(cpu, inst.op2, &size);
 
         if (reg != NULL) {
-            leer_memoria_cpu(dir_fisica, reg_datos, size);
+            leer_memoria_cpu(dir_fisica, reg, size);
         }
 
         return 0;
@@ -527,7 +527,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         }
 
         if (buffer_io_out && tamanio <= TAM_MAX_BUFFER_IO) {
-            if (leer_memoria_cpu(dir_fisica, reg_datos, size) != 0) {
+            if (leer_memoria_cpu(dir_fisica, buffer_io_out, tamanio) != 0) {
                 return 99;
             }
         }
@@ -580,7 +580,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
             return 99;
         }
 
-        leer_memoria_cpu(dir_fisica, reg_datos, size);
+        leer_memoria_cpu(dir_fisica, reg_datos, size_reg);
 
         return 0;
     }
@@ -609,7 +609,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
             return 99;
         }
 
-        escribir_memoria_cpu(dir_fisica, reg_datos, size);
+        escribir_memoria_cpu(dir_fisica, reg_datos, size_reg);
 
         return 0;
     }
@@ -643,12 +643,12 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         void* buffer = malloc(tam);
         if(buffer == NULL) return 99;
 
-        if(leer_memoria_cpu(dir_fisica, reg_datos, size) != 0){
+        if(leer_memoria_cpu(origen, buffer, tam) != 0){
             free(buffer);
             return 99;
         }
 
-        if(escribir_memoria_cpu(dir_fisica, reg_datos, size) != 0){
+        if(escribir_memoria_cpu(destino, buffer, tam) != 0){
             free(buffer);
             return 99;
         }
@@ -944,6 +944,55 @@ void ciclo_cpu(
     }
 }
 
+int obtener_memory_sticks(
+    int fd_kernel_memory,
+    uint32_t id_cpu
+) {
+    int32_t operacion = OP_OBTENER_MEMORY_STICKS;
+
+    send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
+
+    recv(
+        fd_kernel_memory,
+        &cantidad_sticks_cpu,
+        sizeof(uint32_t),
+        MSG_WAITALL
+    );
+
+    if (cantidad_sticks_cpu > MAX_MEMORY_STICKS) {
+        cantidad_sticks_cpu = MAX_MEMORY_STICKS;
+    }
+
+    for (uint32_t i = 0; i < cantidad_sticks_cpu; i++) {
+        recv(fd_kernel_memory, &sticks_cpu[i].base, sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &sticks_cpu[i].tamanio, sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &sticks_cpu[i].puerto, sizeof(uint32_t), MSG_WAITALL);
+
+        char puerto_str[16];
+        sprintf(puerto_str, "%u", sticks_cpu[i].puerto);
+
+        sticks_cpu[i].fd = creaConex("127.0.0.1", puerto_str);
+
+        if (sticks_cpu[i].fd == -1) {
+            printf("No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);
+            return -1;
+        }
+
+        handC(sticks_cpu[i].fd, MODULO_CPU);
+
+        send(sticks_cpu[i].fd, &id_cpu, sizeof(uint32_t), 0);
+
+        printf(
+            "CPU conectada a Memory Stick puerto %u - Base %u - Tamaño %u\n",
+            sticks_cpu[i].puerto,
+            sticks_cpu[i].base,
+            sticks_cpu[i].tamanio
+        );
+    }
+
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
     saludar("cpu");
 
@@ -997,41 +1046,7 @@ int main(int argc, char* argv[]) {
     return EXIT_FAILURE;
 }
 
-    int32_t modulo_cpu = MODULO_CPU;
-
-    send(
-        fd_memory_stick,
-        &modulo_cpu,
-        sizeof(int32_t),
-        0
-    );
-
-    send(
-        fd_memory_stick,
-        &id_cpu,
-        sizeof(uint32_t),
-        0
-    );
-
-    int32_t result_memory_stick;
-
-    recv(
-        fd_memory_stick,
-        &result_memory_stick,
-        sizeof(int32_t),
-        MSG_WAITALL
-    );
-
-    if (result_memory_stick == 0) {
-        printf("Conexión exitosa\n");
-    } else {
-        printf("Error en conexión\n");
-    }
-
-    printf("CPU %u conectada a Memory Stick\n", id_cpu);
-
-    printf("CPU %u conectada a Memory Stick\n", id_cpu);
-
+    
     // Conexion al canal de interrupcion: socket dedicado y separado de
     // fd_scheduler. El Scheduler es servidor en PUERTO_INTERRUPT, asi que
     // esto debe conectarse DESPUES de que el Scheduler ya este escuchando
@@ -1041,11 +1056,11 @@ int main(int argc, char* argv[]) {
         PUERTO_INTERRUPT
     );
 
-    if (fd_interrupt == -1) {
+   if (fd_interrupt == -1) {
         printf("No pude conectar canal de interrupcion\n");
         close(fd_scheduler);
         close(fd_kernel_memory);
-        close(fd_memory_stick);
+        for (uint32_t i = 0; i < cantidad_sticks_cpu; i++) close(sticks_cpu[i].fd);
         return EXIT_FAILURE;
     }
 
@@ -1085,14 +1100,14 @@ int main(int argc, char* argv[]) {
         ciclo_cpu(
             fd_scheduler,
             fd_kernel_memory,
-            fd_memory_stick,
+            sticks_cpu[0].fd,
             pid
         );
     }
 
     close(fd_scheduler);
     close(fd_kernel_memory);
-    close(fd_memory_stick);
+    for (uint32_t i = 0; i < cantidad_sticks_cpu; i++) close(sticks_cpu[i].fd);
     close(fd_interrupt);
 
     return EXIT_SUCCESS;

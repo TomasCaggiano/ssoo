@@ -41,8 +41,8 @@ typedef struct {
     uint32_t puerto;
 } t_memory_stick;
 
-uint32_t puerto_base_memory_stick = 4447;
-uint32_t proximo_puerto_memory_stick = 4447;
+uint32_t puerto_base_memory_stick = 4450;
+uint32_t proximo_puerto_memory_stick = 4450;
 typedef struct
 {
     uint32_t pid;
@@ -739,14 +739,17 @@ void *atender_cliente_memory(void *arg)
 
     int32_t tipo_modulo;
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
-
-    if (tipo_modulo == MODULO_CPU)
+if (tipo_modulo == MODULO_CPU)
     {
         printf("## CPU Conectada - FD: %d\n", fd);
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
     }
     else if (tipo_modulo == MODULO_KERNELSCHEDULER)
     {
         printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
     }
     else if (tipo_modulo == MODULO_MEMORIASTICK) {
     int32_t ok = 0;
@@ -798,7 +801,6 @@ void *atender_cliente_memory(void *arg)
         puerto_asignado
     );
 
-    return NULL;
 }
     while (1)
     {
@@ -1029,6 +1031,8 @@ void *atender_cliente_memory(void *arg)
 
                 pthread_mutex_unlock(&mutex_memory_sticks);
 
+                printf("Le dimos todos los sticks a la golosa del CPU\n");
+
                 break;
              }
 
@@ -1093,14 +1097,8 @@ int main(int argc, char *argv[])
 
         pthread_t hilo;
 
-        if (pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente) != 0)
-        {
-            perror("pthread_create");
-            close(*fd_cliente);
-            free(fd_cliente);
-            continue;
-        }
-
+        pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente);
+    
         pthread_detach(hilo);
     }
 

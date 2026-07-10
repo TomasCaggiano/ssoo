@@ -17,7 +17,7 @@
 #include "protocolo_cpu.h"
 #include "protocolIO.h"
 
-#define RUTA_CONFIG "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_scheduler/scheduler.config"
+#define RUTA_CONFIG "kernel.config"
 
 // ==========================
 // CONFIGURACION (leida de kernel.config)
