@@ -1,4 +1,6 @@
 #include <utils/hello.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <utils/connect.h>
 #include <commons/config.h>
 
@@ -17,7 +19,6 @@ FILE* archivo_swap;
 int main(int argc, char* argv[])
 {
     saludar("swap");
-    
 
     if(argc < 2){
         printf("Uso: ./bin/swap <archivo_config>\n");

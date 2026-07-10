@@ -60,6 +60,14 @@ typedef struct
 
 } t_contexto;
 
+typedef struct
+{
+    uint32_t numero;
+    bool ocupado;
+    uint32_t pid;
+    uint32_t id_segmento;
+} t_bloque_swap;
+
 // =========== VARIABLES GLOBALES ================
 t_list *contextos;
 pthread_mutex_t mutex_contextos;
@@ -75,6 +83,9 @@ char *algoritmo_asignacion = "BEST"; // O "WORST"
 int fd_swap = -1;
 int swap_block_size = 0;
 int swap_total_size = 0;
+
+t_list *bloques_swap;
+pthread_mutex_t mutex_swap;
 
 
 // TODO: leer SEGMENT_MAX_SIZE del archivo de configuración (memory.config)
@@ -171,6 +182,7 @@ void destruir_programa(t_programa *p)
 
 void cargar_programa_en_memoria(uint32_t pid, char *path)
 {
+    printf("MEMORY: intentando abrir '%s'\n", path);   // ← agregá esto
     t_programa *prog = malloc(sizeof(t_programa));
     prog->pid = pid;
     prog->instrucciones = list_create();
@@ -184,6 +196,8 @@ void cargar_programa_en_memoria(uint32_t pid, char *path)
         return;
     }
 
+    printf("MEMORY: archivo abierto OK, leyendo instrucciones\n");  // ← y esto
+    
     char linea[MAX_LINE];
 
     while (fgets(linea, MAX_LINE, f))
@@ -732,6 +746,176 @@ void leer_de_swap(uint32_t bloque, void* buffer) {
 }
 
 
+// Suspender procesos del swap
+void suspender_proceso(uint32_t pid) {
+    t_contexto* ctx = contexto_buscar(pid);
+    if (ctx == NULL) return;
+
+    pthread_mutex_lock(&mutex_contextos);
+    pthread_mutex_lock(&mutex_swap);
+
+    for (int j = 0; j < list_size(ctx->segmentos); j++) {
+        t_segmento* seg = list_get(ctx->segmentos, j);
+
+        int bloques_necesarios = (seg->limite + swap_block_size - 1) / swap_block_size;
+        int bloque_inicio = -1;
+        int contiguos = 0;
+
+        for (int i = 0; i < list_size(bloques_swap); i++) {
+            t_bloque_swap* b = list_get(bloques_swap, i);
+            if (!b->ocupado) {
+                if (contiguos == 0) bloque_inicio = i;
+                contiguos++;
+                if (contiguos == bloques_necesarios) break;
+            } else {
+                contiguos = 0;
+                bloque_inicio = -1;
+            }
+        }
+
+        if (bloque_inicio == -1) {
+            printf("## ERROR: no hay bloques SWAP para suspender PID %u\n", pid);
+            continue;
+        }
+
+        void* buffer = malloc(swap_block_size);
+
+        for (int k = 0; k < bloques_necesarios; k++) {
+            t_bloque_swap* b = list_get(bloques_swap, bloque_inicio + k);
+            b->ocupado = true;
+            b->pid = pid;
+            b->id_segmento = seg->id;
+
+            uint32_t offset = k * swap_block_size;
+            uint32_t dir_fisica = seg->base + offset;
+            uint32_t bytes = (offset + swap_block_size > seg->limite)
+                ? seg->limite - offset : swap_block_size;
+
+            memset(buffer, 0, swap_block_size);
+
+            pthread_mutex_lock(&mutex_memory_sticks);
+            t_memory_stick* stick = NULL;
+            for (int i = 0; i < list_size(memory_sticks); i++) {
+                t_memory_stick* s = list_get(memory_sticks, i);
+                if (dir_fisica >= s->base && dir_fisica < s->base + s->tamanio) {
+                    stick = s;
+                    break;
+                }
+            }
+
+            if (stick != NULL) {
+                uint32_t dir_local = dir_fisica - stick->base;
+                int32_t op = OP_LEER_MEMORIA;
+                int32_t estado;
+                send(stick->fd, &op, sizeof(int32_t), 0);
+                send(stick->fd, &dir_local, sizeof(uint32_t), 0);
+                send(stick->fd, &bytes, sizeof(uint32_t), 0);
+                recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+                if (estado == 0)
+                    recv(stick->fd, buffer, bytes, MSG_WAITALL);
+            }
+            pthread_mutex_unlock(&mutex_memory_sticks);
+
+            escribir_en_swap(b->numero, buffer);
+        }
+
+        free(buffer);
+
+        // Liberar hueco en memoria
+        t_hueco* hueco = malloc(sizeof(t_hueco));
+        hueco->base = seg->base;
+        hueco->tamanio = seg->limite;
+        pthread_mutex_lock(&mutex_huecos);
+        list_add(huecos_libres, hueco);
+        pthread_mutex_unlock(&mutex_huecos);
+    }
+
+    pthread_mutex_unlock(&mutex_swap);
+    pthread_mutex_unlock(&mutex_contextos);
+
+    printf("## PID: %u suspendido a SWAP\n", pid);
+}
+
+// Dessuspender procesos del swap
+void dessuspender_proceso(uint32_t pid) {
+    t_contexto* ctx = contexto_buscar(pid);
+    if (ctx == NULL) return;
+
+    pthread_mutex_lock(&mutex_contextos);
+    pthread_mutex_lock(&mutex_swap);
+    pthread_mutex_lock(&mutex_huecos);
+
+    for (int j = 0; j < list_size(ctx->segmentos); j++) {
+        t_segmento* seg = list_get(ctx->segmentos, j);
+
+        // Buscar hueco libre
+        t_hueco* hueco = seleccionar_hueco(seg->limite);
+        if (hueco == NULL) {
+            printf("## ERROR: no hay espacio para des-suspender PID %u\n", pid);
+            continue;
+        }
+
+        uint32_t nueva_base = hueco->base;
+        hueco->base += seg->limite;
+        hueco->tamanio -= seg->limite;
+        if (hueco->tamanio == 0) {
+            list_remove_element(huecos_libres, hueco);
+            free(hueco);
+        }
+
+        void* buffer = malloc(swap_block_size);
+        int bloques_necesarios = (seg->limite + swap_block_size - 1) / swap_block_size;
+
+        for (int k = 0; k < bloques_necesarios; k++) {
+            // Buscar bloque en swap
+            for (int i = 0; i < list_size(bloques_swap); i++) {
+                t_bloque_swap* b = list_get(bloques_swap, i);
+                if (b->ocupado && b->pid == pid && b->id_segmento == seg->id) {
+                    leer_de_swap(b->numero, buffer);
+                    b->ocupado = false;
+
+                    uint32_t offset = k * swap_block_size;
+                    uint32_t dir_fisica = nueva_base + offset;
+                    uint32_t bytes = (offset + swap_block_size > seg->limite)
+                        ? seg->limite - offset : swap_block_size;
+
+                    pthread_mutex_lock(&mutex_memory_sticks);
+                    t_memory_stick* stick = NULL;
+                    for (int s = 0; s < list_size(memory_sticks); s++) {
+                        t_memory_stick* ms = list_get(memory_sticks, s);
+                        if (dir_fisica >= ms->base && dir_fisica < ms->base + ms->tamanio) {
+                            stick = ms;
+                            break;
+                        }
+                    }
+                    if (stick != NULL) {
+                        uint32_t dir_local = dir_fisica - stick->base;
+                        int32_t op = OP_ESCRIBIR_MEMORIA;
+                        int32_t estado;
+                        send(stick->fd, &op, sizeof(int32_t), 0);
+                        send(stick->fd, &dir_local, sizeof(uint32_t), 0);
+                        send(stick->fd, &bytes, sizeof(uint32_t), 0);
+                        send(stick->fd, buffer, bytes, 0);
+                        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+                    }
+                    pthread_mutex_unlock(&mutex_memory_sticks);
+                    break;
+                }
+            }
+        }
+
+        seg->base = nueva_base;
+        free(buffer);
+    }
+
+    pthread_mutex_unlock(&mutex_huecos);
+    pthread_mutex_unlock(&mutex_swap);
+    pthread_mutex_unlock(&mutex_contextos);
+
+    printf("## PID: %u des-suspendido de SWAP\n", pid);
+}
+
+
 void *atender_cliente_memory(void *arg)
 {
     int fd = *(int *)arg;
@@ -739,69 +923,65 @@ void *atender_cliente_memory(void *arg)
 
     int32_t tipo_modulo;
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
-if (tipo_modulo == MODULO_CPU)
-    {
+
+    if (tipo_modulo == MODULO_CPU) {
         printf("## CPU Conectada - FD: %d\n", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
-    else if (tipo_modulo == MODULO_KERNELSCHEDULER)
-    {
+    else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
         printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
     else if (tipo_modulo == MODULO_MEMORIASTICK) {
-    int32_t ok = 0;
-    send(fd, &ok, sizeof(int32_t), 0);
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
 
-    uint32_t tamanio_stick;
+        uint32_t tamanio_stick;
+        if (recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+            close(fd);
+            return NULL;
+        }
 
-    if (recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-        close(fd);
-        return NULL;
+        pthread_mutex_lock(&mutex_memory_sticks);
+        uint32_t base = 0;
+        for (int i = 0; i < list_size(memory_sticks); i++) {
+            t_memory_stick* s = list_get(memory_sticks, i);
+            base += s->tamanio;
+        }
+
+        uint32_t puerto_asignado = proximo_puerto_memory_stick;
+        proximo_puerto_memory_stick++;
+
+        t_memory_stick* nuevo = malloc(sizeof(t_memory_stick));
+        nuevo->fd = fd;
+        nuevo->base = base;
+        nuevo->tamanio = tamanio_stick;
+        nuevo->puerto = puerto_asignado;
+        list_add(memory_sticks, nuevo);
+
+        t_hueco* hueco = malloc(sizeof(t_hueco));
+        hueco->base = base;
+        hueco->tamanio = tamanio_stick;
+
+        pthread_mutex_lock(&mutex_huecos);
+        list_add(huecos_libres, hueco);
+        pthread_mutex_unlock(&mutex_huecos);
+        pthread_mutex_unlock(&mutex_memory_sticks);
+
+        send(fd, &puerto_asignado, sizeof(uint32_t), 0);
+
+        printf("## Memory Stick de %u bytes Conectada - Puerto: %u\n",
+            tamanio_stick, puerto_asignado);
+    }
+    else if (tipo_modulo == MODULO_SWAP) {
+        fd_swap = fd;
+        printf("## SWAP Conectado - FD: %d\n", fd);
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
     }
 
-    pthread_mutex_lock(&mutex_memory_sticks);
-
-    uint32_t base = 0;
-
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        t_memory_stick* s = list_get(memory_sticks, i);
-        base += s->tamanio;
-    }
-
-    uint32_t puerto_asignado = proximo_puerto_memory_stick;
-    proximo_puerto_memory_stick++;
-
-    t_memory_stick* nuevo = malloc(sizeof(t_memory_stick));
-
-    nuevo->fd = fd;
-    nuevo->base = base;
-    nuevo->tamanio = tamanio_stick;
-    nuevo->puerto = puerto_asignado;
-
-    list_add(memory_sticks, nuevo);
-
-    t_hueco* hueco = malloc(sizeof(t_hueco));
-    hueco->base = base;
-    hueco->tamanio = tamanio_stick;
-
-    pthread_mutex_lock(&mutex_huecos);
-    list_add(huecos_libres, hueco);
-    pthread_mutex_unlock(&mutex_huecos);
-
-    pthread_mutex_unlock(&mutex_memory_sticks);
-
-    send(fd, &puerto_asignado, sizeof(uint32_t), 0);
-
-    printf(
-        "## Memory Stick de %u bytes Conectada - Puerto: %u\n",
-        tamanio_stick,
-        puerto_asignado
-    );
-
-}
     while (1)
     {
         int32_t operacion;
@@ -1006,13 +1186,38 @@ if (tipo_modulo == MODULO_CPU)
             break;
         }
 
-        case OP_INFO_SWAP: {
+        case OP_INFO_SWAP:
+{
         recv(fd, &swap_block_size, sizeof(int), MSG_WAITALL);
         recv(fd, &swap_total_size, sizeof(int), MSG_WAITALL);
 
-        printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d\n", swap_block_size, swap_total_size);
-        break;
+        pthread_mutex_lock(&mutex_swap);
+
+        list_clean_and_destroy_elements(bloques_swap, free);
+
+        uint32_t cantidad_bloques = swap_total_size / swap_block_size;
+
+        for (uint32_t i = 0; i < cantidad_bloques; i++)
+        {
+            t_bloque_swap *bloque = malloc(sizeof(t_bloque_swap));
+
+            bloque->numero = i;
+            bloque->ocupado = false;
+
+            list_add(bloques_swap, bloque);
         }
+
+        pthread_mutex_unlock(&mutex_swap);
+
+        printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d\n",
+            swap_block_size,
+            swap_total_size);
+
+        printf("## Bloques de SWAP inicializados: %u\n",
+            cantidad_bloques);
+
+        break;
+}   
 
         case OP_OBTENER_MEMORY_STICKS: {
                 pthread_mutex_lock(&mutex_memory_sticks);
@@ -1035,6 +1240,25 @@ if (tipo_modulo == MODULO_CPU)
 
                 break;
              }
+
+        case OP_SUSPENDER_PROCESO: {
+            uint32_t pid;
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+            suspender_proceso(pid);
+            int32_t ok = 0;
+            send(fd, &ok, sizeof(int32_t), 0);
+            break;
+        }   
+
+        case OP_DESSUSPENDER_PROCESO: {
+            uint32_t pid;
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+            dessuspender_proceso(pid);
+            int32_t ok = 0;
+            send(fd, &ok, sizeof(int32_t), 0);
+            break;
+        }
+
 
         default:
             printf("## Operacion desconocida recibida: %d\n", operacion);
@@ -1059,6 +1283,7 @@ int main(int argc, char *argv[])
     programas = list_create();
     memory_sticks = list_create();
     huecos_libres = list_create();
+    bloques_swap = list_create();
 
 
     // Mutex
@@ -1066,6 +1291,7 @@ int main(int argc, char *argv[])
     pthread_mutex_init(&mutex_programas, NULL);
     pthread_mutex_init(&mutex_memory_sticks, NULL);
     pthread_mutex_init(&mutex_huecos, NULL);
+    pthread_mutex_init(&mutex_swap, NULL);
 
 
     // Servidor Kernel Memory
