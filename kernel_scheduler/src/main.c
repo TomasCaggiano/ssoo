@@ -73,7 +73,7 @@ void pasar_a_ready(t_pcb* pcb);
 // ==========================
 t_pcb* exec_actual = NULL;
 pthread_mutex_t mutex_exec;
-
+ 
 t_queue* cola_new;
 t_queue* cola_exit;
 t_queue** colas_prioridad; // array de tamanio cantidad_colas
