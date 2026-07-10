@@ -22,7 +22,8 @@ typedef enum {
     OP_ELIMINAR_SEGMENTO = 9,
     OP_INFO_SWAP = 10,
     OP_LEER_SWAP = 11,
-    OP_ESCRIBIR_SWAP = 12
+    OP_ESCRIBIR_SWAP = 12,
+    OP_OBTENER_MEMORY_STICKS = 13
 } t_operacion;
 
 

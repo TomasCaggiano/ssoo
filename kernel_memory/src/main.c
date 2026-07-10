@@ -38,7 +38,11 @@ typedef struct {
     int fd;
     uint32_t base;
     uint32_t tamanio;
+    uint32_t puerto;
 } t_memory_stick;
+
+uint32_t puerto_base_memory_stick = 4447;
+uint32_t proximo_puerto_memory_stick = 4447;
 typedef struct
 {
     uint32_t pid;
@@ -745,31 +749,37 @@ void *atender_cliente_memory(void *arg)
         printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
     }
     else if (tipo_modulo == MODULO_MEMORIASTICK) {
-    // Mandamos OK primero
     int32_t ok = 0;
     send(fd, &ok, sizeof(int32_t), 0);
 
-    // Recibimos el tamaño
     uint32_t tamanio_stick;
-    recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL);
 
-    // Calculamos la base sumando tamaños de sticks ya conectados
+    if (recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        close(fd);
+        return NULL;
+    }
+
     pthread_mutex_lock(&mutex_memory_sticks);
 
     uint32_t base = 0;
+
     for (int i = 0; i < list_size(memory_sticks); i++) {
         t_memory_stick* s = list_get(memory_sticks, i);
         base += s->tamanio;
     }
 
+    uint32_t puerto_asignado = proximo_puerto_memory_stick;
+    proximo_puerto_memory_stick++;
+
     t_memory_stick* nuevo = malloc(sizeof(t_memory_stick));
+
     nuevo->fd = fd;
     nuevo->base = base;
     nuevo->tamanio = tamanio_stick;
+    nuevo->puerto = puerto_asignado;
 
     list_add(memory_sticks, nuevo);
 
-    // Agregamos hueco
     t_hueco* hueco = malloc(sizeof(t_hueco));
     hueco->base = base;
     hueco->tamanio = tamanio_stick;
@@ -780,34 +790,16 @@ void *atender_cliente_memory(void *arg)
 
     pthread_mutex_unlock(&mutex_memory_sticks);
 
-    printf("## Memory Stick de %u bytes Conectado - FD: %d\n", tamanio_stick, fd);
-    return NULL; // el hilo termina, el fd queda abierto en la lista
-    }
-    else if (tipo_modulo == MODULO_SWAP) 
-    {
-    fd_swap = fd;
-    printf("## SWAP Conectado - FD: %d\n", fd);
-    }
+    send(fd, &puerto_asignado, sizeof(uint32_t), 0);
 
-    int32_t resultado_ok = 0;
-    send(fd, &resultado_ok, sizeof(int32_t), 0);
+    printf(
+        "## Memory Stick de %u bytes Conectada - Puerto: %u\n",
+        tamanio_stick,
+        puerto_asignado
+    );
 
-    if (tipo_modulo == MODULO_MEMORIASTICK)
-    {
-        uint32_t tamanio_stick;
-        recv(fd, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL);
-
-        t_hueco *hueco = malloc(sizeof(t_hueco));
-        hueco->base = 0;
-        hueco->tamanio = tamanio_stick;
-
-        pthread_mutex_lock(&mutex_huecos);
-        list_add(huecos_libres, hueco);
-        pthread_mutex_unlock(&mutex_huecos);
-
-        printf("## Memory Stick de %u bytes Conectado - FD: %d\n", tamanio_stick, fd);
-    }
-
+    return NULL;
+}
     while (1)
     {
         int32_t operacion;
@@ -1019,6 +1011,26 @@ void *atender_cliente_memory(void *arg)
         printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d\n", swap_block_size, swap_total_size);
         break;
         }
+
+        case OP_OBTENER_MEMORY_STICKS: {
+                pthread_mutex_lock(&mutex_memory_sticks);
+
+                uint32_t cantidad = list_size(memory_sticks);
+
+                send(fd, &cantidad, sizeof(uint32_t), 0);
+
+                for (uint32_t i = 0; i < cantidad; i++) {
+                    t_memory_stick* stick = list_get(memory_sticks, i);
+
+                    send(fd, &stick->base, sizeof(uint32_t), 0);
+                    send(fd, &stick->tamanio, sizeof(uint32_t), 0);
+                    send(fd, &stick->puerto, sizeof(uint32_t), 0);
+                }
+
+                pthread_mutex_unlock(&mutex_memory_sticks);
+
+                break;
+             }
 
         default:
             printf("## Operacion desconocida recibida: %d\n", operacion);

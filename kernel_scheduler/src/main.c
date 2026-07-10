@@ -17,7 +17,7 @@
 #include "protocolo_cpu.h"
 #include "protocolIO.h"
 
-#define RUTA_CONFIG "kernel.config"
+#define RUTA_CONFIG "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_scheduler/scheduler.config"
 
 // ==========================
 // CONFIGURACION (leida de kernel.config)
@@ -928,7 +928,7 @@ int main(int argc, char* argv[]) {
     saludar("kernel_scheduler");
 
     cargar_config();
-
+    printf("Check config\n");
     iniciar_colas();
     iniciar_mutexes();
     iniciar_semaforos();

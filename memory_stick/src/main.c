@@ -159,11 +159,10 @@ void* atender_cliente_memory_stick(void* arg) {
 int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
-    if (argc < 3) {
-        printf("Uso: %s <tamanio_memoria>\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
+    if (argc < 2) {
+    printf("Uso: %s <tamanio_memoria>\n", argv[0]);
+    return EXIT_FAILURE;
+}
     t_memory_stick stick;
 
     stick.tamanio = atoi(argv[1]);
@@ -200,7 +199,24 @@ int main(int argc, char* argv[]) {
 
     printf("## Conectado a Kernel Memory\n");
 
-    int fd_escucha = inicServ(argv[2]);
+    send(fd_kernel_memory, &stick.tamanio, sizeof(uint32_t), 0);
+
+uint32_t puerto_asignado;
+
+if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+    printf("No recibi puerto asignado por Kernel Memory\n");
+    free(stick.memoria);
+    close(fd_kernel_memory);
+    return EXIT_FAILURE;
+}
+
+printf("Memory Stick: puerto asignado = %u\n", puerto_asignado);
+printf("## Conectado a Kernel Memory\n");
+
+    char puerto_str[16];
+    sprintf(puerto_str, "%u", puerto_asignado);
+
+int fd_escucha = inicServ(puerto_str);
 
     if (fd_escucha == -1) {
         free(stick.memoria);
