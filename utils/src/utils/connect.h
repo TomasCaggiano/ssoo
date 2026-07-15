@@ -22,7 +22,9 @@ typedef enum {
     OP_ELIMINAR_SEGMENTO = 9,
     OP_INFO_SWAP = 10,
     OP_LEER_SWAP = 11,
-    OP_ESCRIBIR_SWAP = 12
+    OP_ESCRIBIR_SWAP = 12,
+    OP_SUSPENDER_PROCESO = 13,
+    OP_DESUSPENDER_PROCESO = 14
 } t_operacion;
 
 

@@ -118,6 +118,18 @@ int main(int argc, char* argv[])
             break;
         }
 
+        case OP_SUSPENDER_PROCESO:
+        {
+            suspender_proceso(fd_conexion);
+            break;
+        }
+
+        case OP_DESUSPENDER_PROCESO:
+        {
+            desuspender_proceso(fd_conexion);
+            break;
+        }       
+
         default:
             printf("Operacion desconocida: %d\n", operacion);
             break;
@@ -179,4 +191,101 @@ void leer_bloque(uint32_t numero_bloque, void* buffer)
     }
 
     printf("## Lectura del bloque: %u\n", numero_bloque);
+}
+
+void suspender_proceso(int fd_conexion)
+{
+    uint32_t cantidad_bloques;
+
+    recv(
+        fd_conexion,
+        &cantidad_bloques,
+        sizeof(uint32_t),
+        MSG_WAITALL
+    );
+
+    printf(
+        "Suspendiendo proceso. Cantidad de bloques: %u\n",
+        cantidad_bloques
+    );
+
+    for(uint32_t i = 0; i < cantidad_bloques; i++)
+    {
+        uint32_t numero_bloque;
+
+        recv(
+            fd_conexion,
+            &numero_bloque,
+            sizeof(uint32_t),
+            MSG_WAITALL
+        );
+
+        void* buffer = malloc(block_size_global);
+
+        recv(
+            fd_conexion,
+            buffer,
+            block_size_global,
+            MSG_WAITALL
+        );
+
+        escribir_bloque(numero_bloque, buffer);
+
+        free(buffer);
+    }
+
+    int32_t resultado = 1;
+
+    send(
+        fd_conexion,
+        &resultado,
+        sizeof(int32_t),
+        0
+    );
+
+    printf("Proceso suspendido correctamente\n");
+}
+
+void desuspender_proceso(int fd_conexion)
+{
+    uint32_t cantidad_bloques;
+
+    recv(
+        fd_conexion,
+        &cantidad_bloques,
+        sizeof(uint32_t),
+        MSG_WAITALL
+    );
+
+    printf(
+        "Desuspendiendo proceso. Cantidad de bloques: %u\n",
+        cantidad_bloques
+    );
+
+    for(uint32_t i = 0; i < cantidad_bloques; i++)
+    {
+        uint32_t numero_bloque;
+
+        recv(
+            fd_conexion,
+            &numero_bloque,
+            sizeof(uint32_t),
+            MSG_WAITALL
+        );
+
+        void* buffer = malloc(block_size_global);
+
+        leer_bloque(numero_bloque, buffer);
+
+        send(
+            fd_conexion,
+            buffer,
+            block_size_global,
+            0
+        );
+
+        free(buffer);
+    }
+
+    printf("Proceso desuspendido correctamente\n");
 }
