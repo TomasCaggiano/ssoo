@@ -834,18 +834,8 @@ void ciclo_cpu(
         uint32_t tamanio_io = 0;
         char buffer_io[TAM_MAX_BUFFER_IO];
 
-        int resultado = ejecutar(
-            &cpu,
-            inst,
-            fd_memory_stick,
-            tabla_segmentos,
-            cantidad_segmentos,
-            tam_max_segmento,
-            &tipo_io,
-            &parametro_io,
-            &tamanio_io,
-            buffer_io
-        );
+        int resultado = ejecutar(&cpu, inst, fd_memory_stick, tabla_segmentos, cantidad_segmentos,tam_max_segmento,
+            &tipo_io, &parametro_io, &tamanio_io, buffer_io);
 
         if (resultado == -1) {
             printf("Proceso %u finalizado (EXIT)\n", pid);
@@ -910,6 +900,7 @@ void ciclo_cpu(
             int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            printf("CPU: MEM_ALLOC devolvio estado = %d\n", estado);
 
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);

@@ -408,12 +408,20 @@ bool menor_segmento(void *a, void *b)
 
 bool hay_espacio_contiguo(uint32_t size)
 {
+    printf("MEMORY: buscando hueco para %u bytes\n", size);
+    printf("MEMORY: cantidad de huecos = %d\n", list_size(huecos_libres));
+
     for (int i = 0; i < list_size(huecos_libres); i++)
     {
         t_hueco *h = list_get(huecos_libres, i);
+
+        printf("Hueco %d: base=%u tamaño=%u\n",
+               i, h->base, h->tamanio);
+
         if (h->tamanio >= size)
             return true;
     }
+
     return false;
 }
 
@@ -1123,22 +1131,40 @@ void *atender_cliente_memory(void *arg)
         // de mandar esta operacion.
         case OP_CREAR_PROCESO:
         {
-            uint32_t pid;
-            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+        printf("MEMORY: ENTRE A OP_CREAR_PROCESO\n");
 
-            char path[256];
-            recv(fd, path, 256, MSG_WAITALL);
-            path[255] = '\0';
+        uint32_t pid;
+        recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
 
-            t_contexto *ctx = contexto_crear(pid, path);
-            cargar_programa_en_memoria(pid, path);
+        char path[256];
+        recv(fd, path, 256, MSG_WAITALL);
 
-            pthread_mutex_lock(&mutex_contextos);
-            list_add(contextos, ctx);
-            pthread_mutex_unlock(&mutex_contextos);
+        path[255] = '\0';
 
-            printf("## PID: %u - Proceso Creado\n", pid);
-            break;
+        printf("MEMORY: pid=%u path=%s\n", pid, path);
+
+
+        t_contexto *ctx = contexto_crear(pid, path);
+
+        cargar_programa_en_memoria(pid, path);
+
+
+        pthread_mutex_lock(&mutex_contextos);
+        list_add(contextos, ctx);
+        pthread_mutex_unlock(&mutex_contextos);
+
+
+        printf("MEMORY: PROCESO %u CREADO\n", pid);
+
+
+        // NUEVO
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
+
+        printf("MEMORY: OK enviado al Scheduler\n");
+
+
+        break;
         }
 
         case OP_LEER_MEMORIA:
@@ -1224,31 +1250,40 @@ void *atender_cliente_memory(void *arg)
 
         case OP_OBTENER_CONTEXTO:
         {
+            printf("MEMORY: ENTRE A OP_OBTENER_CONTEXTO\n");
+
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
-        printf("MEMORY: OP_OBTENER_CONTEXTO PID=%u\n", pid);
 
-        t_contexto *ctx = contexto_buscar(pid);
+            printf("MEMORY: PID solicitado = %u\n", pid);
 
-        if (ctx == NULL) {
-        printf("MEMORY: CONTEXTO NO ENCONTRADO\n");
-        } else {
-        printf("MEMORY: CONTEXTO ENCONTRADO PC=%u\n", ctx->PC);
-        }
+            t_contexto *ctx = contexto_buscar(pid);
+
+            if(ctx == NULL){
+                printf("MEMORY: CONTEXTO NO ENCONTRADO\n");
+
+                int32_t error = -1;
+                send(fd, &error, sizeof(int32_t), 0);
+                break;
+            }
+
+            printf("MEMORY: CONTEXTO ENCONTRADO\n");
 
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
 
             enviar_contexto(fd, ctx);
+
             break;
         }
-        
+
         case OP_GUARDAR_CONTEXTO:
         {
-        printf("MEMORY: entrando a OP_GUARDAR_CONTEXTO\n");
+            printf("MEMORY: entrando a OP_GUARDAR_CONTEXTO\n");
 
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
             t_contexto *ctx = contexto_buscar(pid);
 
             if (ctx == NULL)
@@ -1259,12 +1294,82 @@ void *atender_cliente_memory(void *arg)
             }
 
             recibir_contexto(fd, ctx);
-            printf("MEMORY: Contexto actualizado. PC=%u\n",ctx->PC);
+
+            printf("MEMORY: Contexto actualizado. PC=%u\n", ctx->PC);
+
+            // recibir_contexto() ya envía el OK a la CPU.
+            // No enviar otro send() acá.
+
+            break;
+        }
+
+        case OP_ELIMINAR_SEGMENTO:
+        {
+            uint32_t pid;
+            uint32_t id_segmento;
+
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+            recv(fd, &id_segmento, sizeof(uint32_t), MSG_WAITALL);
+
+            t_contexto *ctx = contexto_buscar(pid);
+
+            if (ctx == NULL)
+            {
+                int32_t error = -1;
+                send(fd, &error, sizeof(int32_t), 0);
+                break;
+            }
+
+            pthread_mutex_lock(&mutex_contextos);
+
+            t_segmento *seg = NULL;
+
+            for (int i = 0; i < list_size(ctx->segmentos); i++)
+            {
+                t_segmento *aux = list_get(ctx->segmentos, i);
+
+                if (aux->id == id_segmento)
+                {
+                    seg = list_remove(ctx->segmentos, i);
+                    break;
+                }
+            }
+
+            pthread_mutex_unlock(&mutex_contextos);
+
+            if (seg == NULL)
+            {
+                int32_t error = -1;
+                send(fd, &error, sizeof(int32_t), 0);
+                break;
+            }
+
+            pthread_mutex_lock(&mutex_huecos);
+
+            t_hueco *hueco = malloc(sizeof(t_hueco));
+            hueco->base = seg->base;
+            hueco->tamanio = seg->limite;
+
+            list_add(huecos_libres, hueco);
+
+            // Si después implementás fusionar_huecos(), llamala acá.
+            // fusionar_huecos();
+
+            pthread_mutex_unlock(&mutex_huecos);
+
+            printf("## PID: %u - Segmento Eliminado %u\n",
+                pid, id_segmento);
+
+            free(seg);
+
+            int32_t ok = 0;
+            send(fd, &ok, sizeof(int32_t), 0);
+
             break;
         }
 
         case OP_INFO_SWAP:
-{
+        {
         recv(fd, &swap_block_size, sizeof(int), MSG_WAITALL);
         recv(fd, &swap_total_size, sizeof(int), MSG_WAITALL);
 
@@ -1338,7 +1443,6 @@ void *atender_cliente_memory(void *arg)
             send(fd, &ok, sizeof(int32_t), 0);
             break;
         }
-
 
         default:
             printf("## Operacion desconocida recibida: %d\n", operacion);
