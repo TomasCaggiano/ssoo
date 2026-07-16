@@ -44,6 +44,25 @@ typedef struct
 
 typedef struct
 {
+    uint32_t numero_bloque;
+    uint32_t bytes_validos;
+} t_bloque_swap;
+
+typedef struct
+{
+    uint32_t id_segmento;
+    uint32_t tamanio;
+    t_list* bloques;
+} t_segmento_suspendido;
+
+typedef struct
+{
+    uint32_t pid;
+    t_list* segmentos;
+} t_proceso_suspendido;
+
+typedef struct
+{
     uint32_t pid;
 
     // Registros de la CPU
@@ -78,6 +97,15 @@ char *algoritmo_asignacion = "BEST"; // O "WORST"
 int fd_swap = -1;
 int swap_block_size = 0;
 int swap_total_size = 0;
+int cantidad_bloques_swap = 0;
+
+bool* bloques_swap_ocupados = NULL;
+
+t_list* procesos_suspendidos;
+
+pthread_mutex_t mutex_bloques_swap;
+pthread_mutex_t mutex_procesos_suspendidos;
+pthread_mutex_t mutex_socket_swap;
 
 // TODO: leer SEGMENT_MAX_SIZE del archivo de configuración memory.config
 uint32_t tam_max_segmento = 256;
@@ -87,6 +115,34 @@ uint32_t tam_max_segmento = 256;
 int memory_stick_conectado(void);
 void escribir_en_swap(uint32_t bloque, void *buffer);
 void leer_de_swap(uint32_t bloque, void *buffer);
+int reservar_bloque_swap(void);
+void liberar_bloque_swap(uint32_t numero_bloque);
+int leer_memoria_interna(
+    uint32_t direccion,
+    uint32_t tamanio,
+    void* buffer
+);
+
+int escribir_memoria_interna(
+    uint32_t direccion,
+    uint32_t tamanio,
+    void* buffer
+);
+
+int suspender_proceso_en_swap(uint32_t pid);
+
+int contar_bloques_libres_swap(void);
+int proceso_esta_suspendido(uint32_t pid);
+
+void consolidar_huecos_libres(void);
+
+void destruir_bloque_suspendido(void* elemento);
+void destruir_segmento_suspendido(void* elemento);
+void destruir_proceso_suspendido(void* elemento);
+bool hueco_esta_antes(
+    void* primero,
+    void* segundo
+);
 
 //================================================
 
@@ -422,6 +478,224 @@ void enviar_error(int fd)
     send(fd, &error, sizeof(int32_t), 0);
 }
 
+int leer_memoria_interna(
+    uint32_t direccion,
+    uint32_t tamanio,
+    void* buffer)
+{
+    uint32_t direccion_actual = direccion;
+    uint32_t bytes_restantes = tamanio;
+    uint32_t offset = 0;
+
+    pthread_mutex_lock(&mutex_memory_sticks);
+
+    while(bytes_restantes > 0)
+    {
+        t_memory_stick* stick = NULL;
+
+        for(int i = 0; i < list_size(memory_sticks); i++)
+        {
+            t_memory_stick* actual =
+                list_get(memory_sticks, i);
+
+            if(
+                direccion_actual >= actual->base &&
+                direccion_actual <
+                    actual->base + actual->tamanio
+            )
+            {
+                stick = actual;
+                break;
+            }
+        }
+
+        if(stick == NULL)
+        {
+            pthread_mutex_unlock(
+                &mutex_memory_sticks
+            );
+
+            return -1;
+        }
+
+        uint32_t direccion_local =
+            direccion_actual - stick->base;
+
+        uint32_t disponibles =
+            stick->tamanio - direccion_local;
+
+        uint32_t bytes_a_leer =
+            bytes_restantes < disponibles
+                ? bytes_restantes
+                : disponibles;
+
+        int32_t operacion = OP_LEER_MEMORIA;
+
+        send(
+            stick->fd,
+            &operacion,
+            sizeof(int32_t),
+            0
+        );
+
+        send(
+            stick->fd,
+            &direccion_local,
+            sizeof(uint32_t),
+            0
+        );
+
+        send(
+            stick->fd,
+            &bytes_a_leer,
+            sizeof(uint32_t),
+            0
+        );
+
+        int32_t estado;
+
+        recv(
+            stick->fd,
+            &estado,
+            sizeof(int32_t),
+            MSG_WAITALL
+        );
+
+        if(estado != 0)
+        {
+            pthread_mutex_unlock(
+                &mutex_memory_sticks
+            );
+
+            return -1;
+        }
+
+        recv(
+            stick->fd,
+            (char*)buffer + offset,
+            bytes_a_leer,
+            MSG_WAITALL
+        );
+
+        direccion_actual += bytes_a_leer;
+        offset += bytes_a_leer;
+        bytes_restantes -= bytes_a_leer;
+    }
+
+    pthread_mutex_unlock(&mutex_memory_sticks);
+
+    return 0;
+}
+
+int escribir_memoria_interna(
+    uint32_t direccion,
+    uint32_t tamanio,
+    void* buffer)
+{
+    uint32_t direccion_actual = direccion;
+    uint32_t bytes_restantes = tamanio;
+    uint32_t offset = 0;
+
+    pthread_mutex_lock(&mutex_memory_sticks);
+
+    while(bytes_restantes > 0)
+    {
+        t_memory_stick* stick = NULL;
+
+        for(int i = 0; i < list_size(memory_sticks); i++)
+        {
+            t_memory_stick* actual =
+                list_get(memory_sticks, i);
+
+            if(
+                direccion_actual >= actual->base &&
+                direccion_actual <
+                    actual->base + actual->tamanio
+            )
+            {
+                stick = actual;
+                break;
+            }
+        }
+
+        if(stick == NULL)
+        {
+            pthread_mutex_unlock(
+                &mutex_memory_sticks
+            );
+
+            return -1;
+        }
+
+        uint32_t direccion_local =
+            direccion_actual - stick->base;
+
+        uint32_t disponibles =
+            stick->tamanio - direccion_local;
+
+        uint32_t bytes_a_escribir =
+            bytes_restantes < disponibles
+                ? bytes_restantes
+                : disponibles;
+
+        int32_t operacion = OP_ESCRIBIR_MEMORIA;
+
+        send(
+            stick->fd,
+            &operacion,
+            sizeof(int32_t),
+            0
+        );
+
+        send(
+            stick->fd,
+            &direccion_local,
+            sizeof(uint32_t),
+            0
+        );
+
+        send(
+            stick->fd,
+            &bytes_a_escribir,
+            sizeof(uint32_t),
+            0
+        );
+
+        send(
+            stick->fd,
+            (char*)buffer + offset,
+            bytes_a_escribir,
+            0
+        );
+
+        int32_t estado;
+
+        recv(
+            stick->fd,
+            &estado,
+            sizeof(int32_t),
+            MSG_WAITALL
+        );
+
+        if(estado != 0)
+        {
+            pthread_mutex_unlock(
+                &mutex_memory_sticks
+            );
+
+            return -1;
+        }
+
+        direccion_actual += bytes_a_escribir;
+        offset += bytes_a_escribir;
+        bytes_restantes -= bytes_a_escribir;
+    }
+
+    pthread_mutex_unlock(&mutex_memory_sticks);
+
+    return 0;
+}
+
 void reenviar_lectura_a_memory_stick(int fd_cliente)
 {
     uint32_t pid, direccion, tamanio;
@@ -679,6 +953,547 @@ t_hueco *seleccionar_hueco(uint32_t tamanio)
         return worst_fit(tamanio);
 }
 
+int reservar_bloque_swap(void)
+{
+    int bloque_encontrado = -1;
+
+    pthread_mutex_lock(&mutex_bloques_swap);
+
+    for(int i = 0; i < cantidad_bloques_swap; i++)
+    {
+        if(!bloques_swap_ocupados[i])
+        {
+            bloques_swap_ocupados[i] = true;
+            bloque_encontrado = i;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_bloques_swap);
+
+    return bloque_encontrado;
+}
+
+void liberar_bloque_swap(uint32_t numero_bloque)
+{
+    pthread_mutex_lock(&mutex_bloques_swap);
+
+    if(numero_bloque < (uint32_t)cantidad_bloques_swap)
+    {
+        bloques_swap_ocupados[numero_bloque] = false;
+    }
+
+    pthread_mutex_unlock(&mutex_bloques_swap);
+}
+
+int contar_bloques_libres_swap(void)
+{
+    int cantidad_libres = 0;
+
+    pthread_mutex_lock(&mutex_bloques_swap);
+
+    for(int i = 0; i < cantidad_bloques_swap; i++)
+    {
+        if(!bloques_swap_ocupados[i])
+        {
+            cantidad_libres++;
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_bloques_swap);
+
+    return cantidad_libres;
+}
+
+int proceso_esta_suspendido(uint32_t pid)
+{
+    int encontrado = 0;
+
+    pthread_mutex_lock(
+        &mutex_procesos_suspendidos
+    );
+
+    for(
+        int i = 0;
+        i < list_size(procesos_suspendidos);
+        i++
+    )
+    {
+        t_proceso_suspendido* proceso =
+            list_get(procesos_suspendidos, i);
+
+        if(proceso->pid == pid)
+        {
+            encontrado = 1;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(
+        &mutex_procesos_suspendidos
+    );
+
+    return encontrado;
+}
+
+void destruir_bloque_suspendido(void* elemento)
+{
+    t_bloque_swap* bloque =
+        (t_bloque_swap*) elemento;
+
+    liberar_bloque_swap(
+        bloque->numero_bloque
+    );
+
+    free(bloque);
+}
+
+void destruir_segmento_suspendido(void* elemento)
+{
+    t_segmento_suspendido* segmento =
+        (t_segmento_suspendido*) elemento;
+
+    list_destroy_and_destroy_elements(
+        segmento->bloques,
+        destruir_bloque_suspendido
+    );
+
+    free(segmento);
+}
+
+void destruir_proceso_suspendido(void* elemento)
+{
+    t_proceso_suspendido* proceso =
+        (t_proceso_suspendido*) elemento;
+
+    list_destroy_and_destroy_elements(
+        proceso->segmentos,
+        destruir_segmento_suspendido
+    );
+
+    free(proceso);
+}
+
+bool hueco_esta_antes(void* primero, void* segundo)
+{
+    t_hueco* hueco_1 = primero;
+    t_hueco* hueco_2 = segundo;
+
+    return hueco_1->base < hueco_2->base;
+}
+
+void consolidar_huecos_libres(void)
+{
+    list_sort(
+        huecos_libres,
+        hueco_esta_antes
+    );
+
+    int i = 0;
+
+    while(i < list_size(huecos_libres) - 1)
+    {
+        t_hueco* actual =
+            list_get(huecos_libres, i);
+
+        t_hueco* siguiente =
+            list_get(huecos_libres, i + 1);
+
+        uint32_t fin_actual =
+            actual->base + actual->tamanio;
+
+        if(fin_actual >= siguiente->base)
+        {
+            uint32_t fin_siguiente =
+                siguiente->base +
+                siguiente->tamanio;
+
+            uint32_t nuevo_fin =
+                fin_actual > fin_siguiente
+                    ? fin_actual
+                    : fin_siguiente;
+
+            actual->tamanio =
+                nuevo_fin - actual->base;
+
+            list_remove(
+                huecos_libres,
+                i + 1
+            );
+
+            free(siguiente);
+        }
+        else
+        {
+            i++;
+        }
+    }
+}
+
+int suspender_proceso_en_swap(uint32_t pid)
+{
+    if(fd_swap == -1)
+    {
+        printf(
+            "## Error suspendiendo PID %u: SWAP no conectado\n",
+            pid
+        );
+
+        return -1;
+    }
+
+    if(
+        swap_block_size <= 0 ||
+        bloques_swap_ocupados == NULL
+    )
+    {
+        printf(
+            "## Error suspendiendo PID %u: SWAP no inicializado\n",
+            pid
+        );
+
+        return -1;
+    }
+
+    if(proceso_esta_suspendido(pid))
+    {
+        printf(
+            "## PID %u ya se encuentra suspendido\n",
+            pid
+        );
+
+        return 0;
+    }
+
+    t_contexto* contexto =
+        contexto_buscar(pid);
+
+    if(contexto == NULL)
+    {
+        printf(
+            "## Error suspendiendo PID %u: contexto inexistente\n",
+            pid
+        );
+
+        return -1;
+    }
+
+    int bloques_necesarios = 0;
+
+    pthread_mutex_lock(&mutex_contextos);
+
+    for(
+        int i = 0;
+        i < list_size(contexto->segmentos);
+        i++
+    )
+    {
+        t_segmento* segmento =
+            list_get(contexto->segmentos, i);
+
+        bloques_necesarios +=
+            (
+                segmento->limite +
+                swap_block_size - 1
+            ) / swap_block_size;
+    }
+
+    pthread_mutex_unlock(&mutex_contextos);
+
+    if(
+        contar_bloques_libres_swap() <
+        bloques_necesarios
+    )
+    {
+        printf(
+            "## Error suspendiendo PID %u: no hay espacio suficiente en SWAP\n",
+            pid
+        );
+
+        return -1;
+    }
+
+    t_proceso_suspendido* suspendido =
+        malloc(sizeof(t_proceso_suspendido));
+
+    if(suspendido == NULL)
+    {
+        return -1;
+    }
+
+    suspendido->pid = pid;
+    suspendido->segmentos = list_create();
+
+    pthread_mutex_lock(&mutex_contextos);
+
+    int cantidad_segmentos =
+        list_size(contexto->segmentos);
+
+    pthread_mutex_unlock(&mutex_contextos);
+
+    for(
+        int i = 0;
+        i < cantidad_segmentos;
+        i++
+    )
+    {
+        pthread_mutex_lock(&mutex_contextos);
+
+        t_segmento* segmento =
+            list_get(contexto->segmentos, i);
+
+        uint32_t id_segmento =
+            segmento->id;
+
+        uint32_t base =
+            segmento->base;
+
+        uint32_t tamanio =
+            segmento->limite;
+
+        pthread_mutex_unlock(&mutex_contextos);
+
+        t_segmento_suspendido*
+            segmento_suspendido =
+                malloc(
+                    sizeof(
+                        t_segmento_suspendido
+                    )
+                );
+
+        if(segmento_suspendido == NULL)
+        {
+            destruir_proceso_suspendido(
+                suspendido
+            );
+
+            return -1;
+        }
+
+        segmento_suspendido->id_segmento =
+            id_segmento;
+
+        segmento_suspendido->tamanio =
+            tamanio;
+
+        segmento_suspendido->bloques =
+            list_create();
+
+        list_add(
+            suspendido->segmentos,
+            segmento_suspendido
+        );
+
+        if(tamanio == 0)
+        {
+            continue;
+        }
+
+        void* datos_segmento =
+            malloc(tamanio);
+
+        if(datos_segmento == NULL)
+        {
+            destruir_proceso_suspendido(
+                suspendido
+            );
+
+            return -1;
+        }
+
+        if(
+            leer_memoria_interna(
+                base,
+                tamanio,
+                datos_segmento
+            ) != 0
+        )
+        {
+            printf(
+                "## Error leyendo segmento %u del PID %u\n",
+                id_segmento,
+                pid
+            );
+
+            free(datos_segmento);
+
+            destruir_proceso_suspendido(
+                suspendido
+            );
+
+            return -1;
+        }
+
+        uint32_t offset = 0;
+
+        while(offset < tamanio)
+        {
+            int numero_bloque =
+                reservar_bloque_swap();
+
+            if(numero_bloque == -1)
+            {
+                free(datos_segmento);
+
+                destruir_proceso_suspendido(
+                    suspendido
+                );
+
+                return -1;
+            }
+
+            uint32_t bytes_restantes =
+                tamanio - offset;
+
+            uint32_t bytes_validos =
+                bytes_restantes <
+                    (uint32_t)swap_block_size
+                    ? bytes_restantes
+                    : (uint32_t)swap_block_size;
+
+            void* buffer_bloque =
+                calloc(
+                    1,
+                    swap_block_size
+                );
+
+            if(buffer_bloque == NULL)
+            {
+                liberar_bloque_swap(
+                    numero_bloque
+                );
+
+                free(datos_segmento);
+
+                destruir_proceso_suspendido(
+                    suspendido
+                );
+
+                return -1;
+            }
+
+            memcpy(
+                buffer_bloque,
+                (char*)datos_segmento +
+                    offset,
+                bytes_validos
+            );
+
+            escribir_en_swap(
+                numero_bloque,
+                buffer_bloque
+            );
+
+            free(buffer_bloque);
+
+            t_bloque_swap*
+                bloque_suspendido =
+                    malloc(
+                        sizeof(t_bloque_swap)
+                    );
+
+            if(bloque_suspendido == NULL)
+            {
+                liberar_bloque_swap(
+                    numero_bloque
+                );
+
+                free(datos_segmento);
+
+                destruir_proceso_suspendido(
+                    suspendido
+                );
+
+                return -1;
+            }
+
+            bloque_suspendido
+                ->numero_bloque =
+                    numero_bloque;
+
+            bloque_suspendido
+                ->bytes_validos =
+                    bytes_validos;
+
+            list_add(
+                segmento_suspendido
+                    ->bloques,
+                bloque_suspendido
+            );
+
+            offset += bytes_validos;
+        }
+
+        free(datos_segmento);
+    }
+
+    /*
+     * Todos los datos ya están guardados en SWAP.
+     * Ahora liberamos la memoria física.
+     */
+
+    pthread_mutex_lock(&mutex_huecos);
+
+    for(
+        int i = 0;
+        i < list_size(contexto->segmentos);
+        i++
+    )
+    {
+        t_segmento* segmento =
+            list_get(contexto->segmentos, i);
+
+        t_hueco* nuevo_hueco =
+            malloc(sizeof(t_hueco));
+
+        nuevo_hueco->base =
+            segmento->base;
+
+        nuevo_hueco->tamanio =
+            segmento->limite;
+
+        list_add(
+            huecos_libres,
+            nuevo_hueco
+        );
+    }
+
+    consolidar_huecos_libres();
+
+    pthread_mutex_unlock(&mutex_huecos);
+
+    pthread_mutex_lock(&mutex_contextos);
+
+    list_clean_and_destroy_elements(
+        contexto->segmentos,
+        free
+    );
+
+    pthread_mutex_unlock(&mutex_contextos);
+
+    pthread_mutex_lock(
+        &mutex_procesos_suspendidos
+    );
+
+    list_add(
+        procesos_suspendidos,
+        suspendido
+    );
+
+    pthread_mutex_unlock(
+        &mutex_procesos_suspendidos
+    );
+
+    printf(
+        "## PID %u suspendido - Segmentos: %d - Bloques SWAP: %d\n",
+        pid,
+        cantidad_segmentos,
+        bloques_necesarios
+    );
+
+    return 0;
+}
+
 void escribir_en_swap(uint32_t bloque, void *buffer)
 {
     if (fd_swap == -1)
@@ -695,6 +1510,7 @@ void escribir_en_swap(uint32_t bloque, void *buffer)
 
     int32_t op = OP_ESCRIBIR_SWAP;
 
+    pthread_mutex_lock(&mutex_socket_swap);
     send(fd_swap, &op, sizeof(int32_t), 0);
     send(fd_swap, &bloque, sizeof(uint32_t), 0);
     send(fd_swap, buffer, swap_block_size, 0);
@@ -702,6 +1518,7 @@ void escribir_en_swap(uint32_t bloque, void *buffer)
     int32_t ok;
     recv(fd_swap, &ok, sizeof(int32_t), MSG_WAITALL);
 
+    pthread_mutex_unlock(&mutex_socket_swap);
     printf("## Escritura del bloque: %u\n", bloque);
 }
 
@@ -721,11 +1538,13 @@ void leer_de_swap(uint32_t bloque, void *buffer)
 
     int32_t op = OP_LEER_SWAP;
 
+    pthread_mutex_lock(&mutex_socket_swap);
     send(fd_swap, &op, sizeof(int32_t), 0);
     send(fd_swap, &bloque, sizeof(uint32_t), 0);
 
     recv(fd_swap, buffer, swap_block_size, MSG_WAITALL);
 
+    pthread_mutex_unlock(&mutex_socket_swap);
     printf("## Lectura del bloque: %u\n", bloque);
 }
 
@@ -1059,14 +1878,62 @@ void *atender_cliente_memory(void *arg)
             break;
         }
 
+    case OP_SUSPENDER_PROCESO:
+    {   
+        uint32_t pid;
+
+        recv(
+            fd,
+            &pid,
+            sizeof(uint32_t),
+            MSG_WAITALL
+        );
+
+        int32_t resultado =
+            suspender_proceso_en_swap(pid);
+
+        send(
+            fd,
+            &resultado,
+            sizeof(int32_t),
+            0
+        );
+
+        break;
+    }
+
         case OP_INFO_SWAP:
         {
-            recv(fd, &swap_block_size, sizeof(int), MSG_WAITALL);
-            recv(fd, &swap_total_size, sizeof(int), MSG_WAITALL);
+            recv(
+                fd,
+                &swap_block_size,
+                sizeof(int),
+                MSG_WAITALL
+            );
 
-            printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d\n",
-                   swap_block_size,
-                   swap_total_size);
+            recv(
+                fd,
+                &swap_total_size,
+                sizeof(int),
+                MSG_WAITALL
+            );
+
+            cantidad_bloques_swap =
+                swap_total_size / swap_block_size;
+
+            free(bloques_swap_ocupados);
+
+            bloques_swap_ocupados = calloc(
+                cantidad_bloques_swap,
+                sizeof(bool)
+            );
+
+            printf(
+                "## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
+                swap_block_size,
+                swap_total_size,
+                cantidad_bloques_swap
+            );
 
             break;
         }
@@ -1095,6 +1962,7 @@ int main(int argc, char *argv[])
     // Listas globales
     contextos = list_create();
     programas = list_create();
+    procesos_suspendidos = list_create();
     memory_sticks = list_create();
     huecos_libres = list_create();
 
@@ -1103,6 +1971,9 @@ int main(int argc, char *argv[])
     pthread_mutex_init(&mutex_programas, NULL);
     pthread_mutex_init(&mutex_memory_sticks, NULL);
     pthread_mutex_init(&mutex_huecos, NULL);
+    pthread_mutex_init(&mutex_bloques_swap, NULL);
+    pthread_mutex_init(&mutex_procesos_suspendidos, NULL);
+    pthread_mutex_init(&mutex_socket_swap, NULL);
 
     // Servidor Kernel Memory
     int fd_escucha = inicServ("4444");

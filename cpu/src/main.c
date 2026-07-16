@@ -813,6 +813,8 @@ void ciclo_cpu(
         }
 
         if (resultado == 2) {
+
+            cpu.PC++;
             printf("Syscall %s - PID %u devuelto a Scheduler (BLOCK)\n", inst.opcode, pid);
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);

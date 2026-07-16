@@ -1,13 +1,16 @@
+#define _POSIX_C_SOURCE 200112L
+
 #include <netdb.h>
 #include <string.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <stdint.h>
 #include <unistd.h>
-#include "connect.h"
 #include <pthread.h>
 #include <stdlib.h>
-#include <netdb.h>
+
+#include "connect.h"
+
 
 int creaConex(char* ip, char* puerto) {
     int err;

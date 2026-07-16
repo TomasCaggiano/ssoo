@@ -17,7 +17,10 @@
 #include "protocolo_cpu.h"
 #include "protocolIO.h"
 
-#define RUTA_CONFIG "kernel.config"
+
+
+int sigue_en_block(uint32_t pid);
+void* temporizador_suspension(void* argumento);
 
 // ==========================
 // CONFIGURACION (leida de kernel.config)
@@ -28,6 +31,11 @@ typedef enum {
     ALGO_RR,
     ALGO_CMN
 } t_algoritmo_global;
+
+typedef struct
+{
+    uint32_t pid;
+} t_args_suspension;
 
 typedef enum {
     ALGO_COLA_FIFO,
@@ -174,65 +182,149 @@ int parsear_lista_algoritmos(char* raw, t_algoritmo_cola** out) {
     return cantidad;
 }
 
-void cargar_config(void) {
-    t_config* config = config_create(RUTA_CONFIG);
+void cargar_config(const char* ruta_config)
+{
+    t_config* config = config_create(ruta_config);
 
-    if (config == NULL) {
-        printf("ADVERTENCIA: no se pudo abrir %s, uso valores por defecto (FIFO, 1 cola)\n", RUTA_CONFIG);
+    if(config == NULL)
+    {
+        printf(
+            "ADVERTENCIA: no se pudo abrir %s, uso valores por defecto (FIFO, 1 cola)\n",
+            ruta_config
+        );
+
         algoritmo_global = ALGO_FIFO;
         cantidad_colas = 1;
-        algoritmo_por_cola = malloc(sizeof(t_algoritmo_cola));
-        algoritmo_por_cola[0] = ALGO_COLA_FIFO;
+
+        algoritmo_por_cola =
+            malloc(sizeof(t_algoritmo_cola));
+
+        algoritmo_por_cola[0] =
+            ALGO_COLA_FIFO;
+
         rr_quantum_ms = 1000;
         desalojo_entre_colas = 0;
         suspension_timeout_ms = 35000;
+
         return;
     }
 
-    if (config_has_property(config, "PLANIFICATION_ALGORITHM")) {
-        algoritmo_global = parsear_algoritmo_global(
-            config_get_string_value(config, "PLANIFICATION_ALGORITHM")
-        );
+    if(config_has_property(
+        config,
+        "PLANIFICATION_ALGORITHM"))
+    {
+        algoritmo_global =
+            parsear_algoritmo_global(
+                config_get_string_value(
+                    config,
+                    "PLANIFICATION_ALGORITHM"
+                )
+            );
     }
 
-    if (config_has_property(config, "RR_QUANTUM")) {
-        rr_quantum_ms = config_get_int_value(config, "RR_QUANTUM");
+    if(config_has_property(config, "RR_QUANTUM"))
+    {
+        rr_quantum_ms =
+            config_get_int_value(
+                config,
+                "RR_QUANTUM"
+            );
     }
 
-    if (config_has_property(config, "QUEUE_PREEMPTION")) {
-        char* val = config_get_string_value(config, "QUEUE_PREEMPTION");
-        desalojo_entre_colas = (strcmp(val, "TRUE") == 0 || strcmp(val, "true") == 0);
+    if(config_has_property(
+        config,
+        "QUEUE_PREEMPTION"))
+    {
+        char* valor =
+            config_get_string_value(
+                config,
+                "QUEUE_PREEMPTION"
+            );
+
+        desalojo_entre_colas =
+            strcmp(valor, "TRUE") == 0 ||
+            strcmp(valor, "true") == 0;
     }
 
-    if (config_has_property(config, "SUSPENSION_TIMEOUT")) {
-        suspension_timeout_ms = config_get_int_value(config, "SUSPENSION_TIMEOUT");
+    if(config_has_property(
+        config,
+        "SUSPENSION_TIMEOUT"))
+    {
+        suspension_timeout_ms =
+            config_get_int_value(
+                config,
+                "SUSPENSION_TIMEOUT"
+            );
     }
 
-    if (algoritmo_global == ALGO_CMN && config_has_property(config, "QUEUES_ALGORITHMS")) {
-        char* raw = config_get_string_value(config, "QUEUES_ALGORITHMS");
-        cantidad_colas = parsear_lista_algoritmos(raw, &algoritmo_por_cola);
+    if(
+        algoritmo_global == ALGO_CMN &&
+        config_has_property(
+            config,
+            "QUEUES_ALGORITHMS"
+        )
+    )
+    {
+        char* raw =
+            config_get_string_value(
+                config,
+                "QUEUES_ALGORITHMS"
+            );
 
-        if (cantidad_colas == 0) {
-            printf("ADVERTENCIA: QUEUES_ALGORITHMS vacio, uso 1 cola FIFO\n");
+        cantidad_colas =
+            parsear_lista_algoritmos(
+                raw,
+                &algoritmo_por_cola
+            );
+
+        if(cantidad_colas == 0)
+        {
+            printf(
+                "ADVERTENCIA: QUEUES_ALGORITHMS vacio, uso 1 cola FIFO\n"
+            );
+
             cantidad_colas = 1;
-            algoritmo_por_cola = malloc(sizeof(t_algoritmo_cola));
-            algoritmo_por_cola[0] = ALGO_COLA_FIFO;
+
+            algoritmo_por_cola =
+                malloc(sizeof(t_algoritmo_cola));
+
+            algoritmo_por_cola[0] =
+                ALGO_COLA_FIFO;
         }
-    } else {
-        // FIFO y RR globales usan una unica "cola" logica (prioridad 0).
+    }
+    else
+    {
         cantidad_colas = 1;
-        algoritmo_por_cola = malloc(sizeof(t_algoritmo_cola));
-        algoritmo_por_cola[0] = (algoritmo_global == ALGO_RR) ? ALGO_COLA_RR : ALGO_COLA_FIFO;
+
+        algoritmo_por_cola =
+            malloc(sizeof(t_algoritmo_cola));
+
+        if(algoritmo_global == ALGO_RR)
+        {
+            algoritmo_por_cola[0] =
+                ALGO_COLA_RR;
+        }
+        else
+        {
+            algoritmo_por_cola[0] =
+                ALGO_COLA_FIFO;
+        }
     }
 
     config_destroy(config);
 
     printf(
         "## Config cargada: algoritmo=%s, cantidad_colas=%d, quantum=%dms, desalojo=%s, suspension_timeout=%dms\n",
-        algoritmo_global == ALGO_FIFO ? "FIFO" : (algoritmo_global == ALGO_RR ? "RR" : "CMN"),
+        algoritmo_global == ALGO_FIFO
+            ? "FIFO"
+            : algoritmo_global == ALGO_RR
+                ? "RR"
+                : "CMN",
         cantidad_colas,
         rr_quantum_ms,
-        desalojo_entre_colas ? "TRUE" : "FALSE",
+        desalojo_entre_colas
+            ? "TRUE"
+            : "FALSE",
         suspension_timeout_ms
     );
 }
@@ -306,8 +398,8 @@ void iniciar_semaforos() {
     sem_init(&sem_cpu_libre, 0, 1);
 }
 
-void pasar_a_block(t_pcb* pcb) {
-
+void pasar_a_block(t_pcb* pcb)
+{
     pcb->estado = BLOCK;
 
     pthread_mutex_lock(&mutex_blocked);
@@ -315,6 +407,22 @@ void pasar_a_block(t_pcb* pcb) {
     pthread_mutex_unlock(&mutex_blocked);
 
     printf("PID %u -> BLOCK\n", pcb->pid);
+
+    t_args_suspension* args =
+        malloc(sizeof(t_args_suspension));
+
+    args->pid = pcb->pid;
+
+    pthread_t hilo_suspension;
+
+    pthread_create(
+        &hilo_suspension,
+        NULL,
+        temporizador_suspension,
+        args
+    );
+
+    pthread_detach(hilo_suspension);
 }
 
 // ==========================
@@ -927,17 +1035,22 @@ int main(int argc, char* argv[]) {
 
     saludar("kernel_scheduler");
 
-    cargar_config();
+    if(argc < 2)
+    {
+        printf(
+            "Uso: ./bin/kernel_scheduler <archivo_config>\n"
+        );
+
+        return EXIT_FAILURE;
+    }
+
+    cargar_config(argv[1]);
 
     iniciar_colas();
     iniciar_mutexes();
     iniciar_semaforos();
 
     fd_interrupt_cpu = -1;
-
-    pthread_t hilo_memory;
-    pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
-    pthread_detach(hilo_memory);
 
     // ======================
     // MEMORY
@@ -951,6 +1064,10 @@ int main(int argc, char* argv[]) {
         printf("ERROR: no se pudo conectar a Kernel Memory. Abortando.\n");
         return EXIT_FAILURE;
     }
+
+    pthread_t hilo_memory;
+    pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
+    pthread_detach(hilo_memory);
 
     // ======================
     // SERVERS
@@ -1005,9 +1122,20 @@ int main(int argc, char* argv[]) {
     // reales de los pseudocodigos de prueba que uses. Antes esto no
     // existia y el path quedaba sin inicializar -> Kernel Memory no
     // tenia de donde leer el programa.
-    t_pcb* p0 = crear_pcb(0, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso0.psc");
-    t_pcb* p1 = crear_pcb(1, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso1.psc");
-    t_pcb* p2 = crear_pcb(2, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso2.psc");
+    t_pcb* p0 = crear_pcb(
+    0,
+    "/home/utnso/Desktop/tpssoo/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso0.psc"
+    );
+
+    t_pcb* p1 = crear_pcb(
+    1,
+    "/home/utnso/Desktop/tpssoo/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso1.psc"
+    );
+
+    t_pcb* p2 = crear_pcb(
+    2,
+    "/home/utnso/Desktop/tpssoo/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso2.psc"
+    );
 
     pthread_mutex_lock(&mutex_new);
     queue_push(cola_new, p0);
@@ -1024,4 +1152,53 @@ int main(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+int sigue_en_block(uint32_t pid)
+{
+    int encontrado = 0;
+
+    pthread_mutex_lock(&mutex_blocked);
+
+    for(int i = 0; i < list_size(lista_blocked); i++)
+    {
+        t_pcb* pcb = list_get(lista_blocked, i);
+
+        if(pcb->pid == pid)
+        {
+            encontrado = 1;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_blocked);
+
+    return encontrado;
+}
+
+void* temporizador_suspension(void* argumento)
+{
+    t_args_suspension* args = argumento;
+    uint32_t pid = args->pid;
+
+    free(args);
+
+    usleep(suspension_timeout_ms * 1000);
+
+    if(sigue_en_block(pid))
+    {
+        printf(
+            "PID %u supero el tiempo de suspension\n",
+            pid
+        );
+    }
+    else
+    {
+        printf(
+            "PID %u se desbloqueo antes del tiempo de suspension\n",
+            pid
+        );
+    }
+
+    return NULL;
 }
