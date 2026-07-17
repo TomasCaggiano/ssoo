@@ -79,8 +79,6 @@ pthread_mutex_t mutex_huecos;
 t_list *memory_sticks;
 pthread_mutex_t mutex_memory_sticks;
 
-char *algoritmo_asignacion = "BEST"; // O "WORST"
-
 int fd_swap = -1;
 int swap_block_size = 0;
 int swap_total_size = 0;
@@ -88,12 +86,12 @@ int swap_total_size = 0;
 t_list *bloques_swap;
 pthread_mutex_t mutex_swap;
 
-
-// TODO: leer SEGMENT_MAX_SIZE del archivo de configuración (memory.config)
-// Por ahora hardcodeado en 256 hasta implementar lectura de config
-// Usar config_get_int_value(config, "SEGMENT_MAX_SIZE")
-uint32_t tam_max_segmento = 256;
-
+// =========== CONFIG ================
+uint32_t tam_max_segmento  = 256;
+char algoritmo_asignacion[16] = "BEST"; // O "WORST"
+uint32_t instruction_delay = 500;
+uint32_t compaction_delay  = 30000;
+char scripts_basepath[512] = "/home/utnso/plug-n-pray-pruebas";
 //================================================
 
 int memory_stick_conectado(void);
@@ -110,6 +108,53 @@ strdup("EXIT") (también heap, también debe liberarse), para que
 el contrato de "siempre liberar lo que devuelve esta función"
 sea uniforme y no haya que distinguir casos.
 */
+
+void leer_config(const char *path_config)
+{
+    FILE *f = fopen(path_config, "r");
+
+    if (!f) {
+        printf("ADVERTENCIA: no se pudo abrir %s, uso valores por defecto\n",
+               path_config);
+        return;
+    }
+
+    char linea[512];
+
+    while (fgets(linea, sizeof(linea), f)) {
+        // Ignorar líneas vacías y comentarios
+        if (linea[0] == '\n' || linea[0] == '#') continue;
+
+        // Quitar el salto de línea
+        linea[strcspn(linea, "\n")] = 0;
+
+        char clave[256], valor[256];
+
+        if (sscanf(linea, "%255[^=]=%255s", clave, valor) != 2) continue;
+
+        if (strcmp(clave, "TAM_MAX_SEGMENTO") == 0) {
+            tam_max_segmento = atoi(valor);
+   } else if (strcmp(clave, "ALLOCATION_STRATEGY") == 0) {
+            strncpy(algoritmo_asignacion, valor, sizeof(algoritmo_asignacion) - 1);
+            algoritmo_asignacion[sizeof(algoritmo_asignacion) - 1] = '\0';
+        } else if (strcmp(clave, "INSTRUCTION_DELAY") == 0) {
+            instruction_delay = atoi(valor);
+        } else if (strcmp(clave, "COMPACTION_DELAY") == 0) {
+            compaction_delay = atoi(valor);
+        } else if (strcmp(clave, "SCRIPTS_BASEPATH") == 0) {
+            strncpy(scripts_basepath, valor, sizeof(scripts_basepath) - 1);
+        }
+        // LOG_LEVEL se puede agregar después cuando implementen logging
+    }
+
+    fclose(f);
+
+    printf("CONFIG: TAM_MAX_SEGMENTO=%u\n",    tam_max_segmento);
+    printf("CONFIG: ALLOCATION_STRATEGY=%s\n", algoritmo_asignacion);
+    printf("CONFIG: INSTRUCTION_DELAY=%u\n",   instruction_delay);
+    printf("CONFIG: COMPACTION_DELAY=%u\n",    compaction_delay);
+    printf("CONFIG: SCRIPTS_BASEPATH=%s\n",    scripts_basepath);
+}
 
 char *obtener_instruccion(uint32_t pid, uint32_t pc)
 {
@@ -184,6 +229,10 @@ void destruir_programa(t_programa *p)
 
 void cargar_programa_en_memoria(uint32_t pid, char *path)
 {
+      // Construir path completo: scripts_basepath + "/" + nombre_archivo
+    char path_completo[768];
+    snprintf(path_completo, sizeof(path_completo), "%s/%s",
+             scripts_basepath, path);
     printf("MEMORY: intentando abrir '%s'\n", path);   // ← agregá esto
     t_programa *prog = malloc(sizeof(t_programa));
     prog->pid = pid;
@@ -1141,7 +1190,6 @@ void *atender_cliente_memory(void *arg)
                 strncpy(respuesta, instr, MAX_LINE - 1);
                 free(instr);
             }
-
             printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
             send(fd, respuesta, MAX_LINE, 0);
             break;
@@ -1525,7 +1573,7 @@ void *atender_cliente_memory(void *arg)
 
             // Eliminar el contexto
             list_remove_element(contextos, ctx);
-            list_clean_and_destroy_elements(ctx->segmentos, free);
+            list_destroy_and_destroy_elements(ctx->segmentos, free);
             free(ctx->path);
             free(ctx);
 
@@ -1555,6 +1603,14 @@ void *atender_cliente_memory(void *arg)
 int main(int argc, char *argv[])
 {
     saludar("kernel_memory");
+
+    if (argc < 2) {
+        printf("Uso: %s <path_config>\n", argv[0]);
+        printf("Ejemplo: %s kernel_memory.config\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    leer_config(argv[1]);
 
     // Listas globales
     contextos = list_create();
@@ -1602,7 +1658,7 @@ int main(int argc, char *argv[])
     
         pthread_detach(hilo);
     }
-
+    
     close(fd_escucha);
 
     return EXIT_SUCCESS;

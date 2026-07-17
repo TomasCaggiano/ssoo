@@ -1,6 +1,6 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
-
+#include <commons/config.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1021,6 +1021,16 @@ int obtener_memory_sticks(
 int main(int argc, char* argv[]) {
     saludar("cpu");
 
+    t_config *config = config_create("src/cpu.config");
+    if (config == NULL) {
+    printf("No pude abrir cpu.config\n");
+    return EXIT_FAILURE;
+}
+
+char *log_level = config_get_string_value(config, "LOG_LEVEL");
+
+printf("LOG_LEVEL = %s\n", log_level);
+
     interrupcion_init();
 
     uint32_t id_cpu = 1;
@@ -1068,6 +1078,7 @@ int main(int argc, char* argv[]) {
     printf("No pude obtener/conectar Memory Sticks\n");
     close(fd_scheduler);
     close(fd_kernel_memory);
+    config_destroy(config);
     return EXIT_FAILURE;
 }
 

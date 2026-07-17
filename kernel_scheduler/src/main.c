@@ -181,8 +181,8 @@ int parsear_lista_algoritmos(char* raw, t_algoritmo_cola** out) {
     return cantidad;
 }
 
-void cargar_config(void) {
-    t_config* config = config_create(RUTA_CONFIG);
+void cargar_config(char* ruta) {
+    t_config* config = config_create(ruta);
 
     if (config == NULL) {
         printf("ADVERTENCIA: no se pudo abrir %s, uso valores por defecto (FIFO, 1 cola)\n", RUTA_CONFIG);
@@ -1148,8 +1148,16 @@ void* escuchar_memory(void* arg) {
 int main(int argc, char* argv[]) {
 
     saludar("kernel_scheduler");
+   if (argc < 3) {
+        printf("Uso: %s [Archivo Config] [Path Proceso Inicial]\n", argv[0]);
+        printf("Ejemplo: %s scheduler.config /home/utnso/pruebas/proceso0.psc\n", argv[0]);
+        return EXIT_FAILURE;
+    }
 
-    cargar_config();
+    char* path_config = argv[1];
+    char* path_proceso_inicial = argv[2];
+
+    cargar_config(path_config);
     printf("Check config\n");
     iniciar_colas();
     iniciar_mutexes();
@@ -1229,19 +1237,16 @@ int main(int argc, char* argv[]) {
     // reales de los pseudocodigos de prueba que uses. Antes esto no
     // existia y el path quedaba sin inicializar -> Kernel Memory no
     // tenia de donde leer el programa.
-    t_pcb* p0 = crear_pcb(0, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso0.psc");
-    t_pcb* p1 = crear_pcb(1, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso1.psc");
-    t_pcb* p2 = crear_pcb(2, "/home/utnso/tp-2026-1c-Culto-Testigos-de-Fiorante/kernel_memory/proceso2.psc");
+    
+    for (int i = 2; i < argc; i++) {
+        t_pcb* pcb = crear_pcb(i - 2, argv[i]);
 
-    pthread_mutex_lock(&mutex_new);
-    queue_push(cola_new, p0);
-    queue_push(cola_new, p1);
-    queue_push(cola_new, p2);
-    pthread_mutex_unlock(&mutex_new);
+        pthread_mutex_lock(&mutex_new);
+        queue_push(cola_new, pcb);
+        pthread_mutex_unlock(&mutex_new);
 
-    sem_post(&sem_new);
-    sem_post(&sem_new);
-    sem_post(&sem_new);
+        sem_post(&sem_new);
+    }
 
     while (1) {
         sleep(1);
