@@ -783,11 +783,8 @@ void limpiar_interrupciones_pendientes(void) {
     pthread_mutex_unlock(&estado_interrupcion.mutex);
 }
 
-void ciclo_cpu(
-    int fd_scheduler,
-    int fd_kernel_memory,
-    int fd_memory_stick,
-    uint32_t pid) {
+void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint32_t pid) {
+
     t_cpu cpu;
     memset(&cpu, 0, sizeof(t_cpu));
 
@@ -839,10 +836,17 @@ void ciclo_cpu(
 
         if (resultado == -1) {
             printf("Proceso %u finalizado (EXIT)\n", pid);
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
-            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+    
+            // Mandar OP_FINALIZAR_PROCESO al Kernel Memory
+            int32_t op = OP_FINALIZAR_PROCESO;
+            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+            
+            int32_t estado;
+            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+            
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
-            return;
+            break;
         }
 
         if (resultado == 99) {
@@ -899,14 +903,32 @@ void ciclo_cpu(
 
             int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+
             printf("CPU: MEM_ALLOC devolvio estado = %d\n", estado);
+
+            if (estado == 0)
+            {
+                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].id, sizeof(uint32_t), MSG_WAITALL);
+
+                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].base, sizeof(uint32_t), MSG_WAITALL);
+
+                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].limite, sizeof(uint32_t), MSG_WAITALL);
+
+                cantidad_segmentos++;
+
+                printf("CPU: agregado segmento id=%u base=%u limite=%u\n",
+                    tabla_segmentos[cantidad_segmentos-1].id,
+                    tabla_segmentos[cantidad_segmentos-1].base,
+                    tabla_segmentos[cantidad_segmentos-1].limite);
+            }
+
+            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
             return;
         }
-
+ 
         if (resultado == 4) {
             cpu.PC++;
             int32_t op = OP_ELIMINAR_SEGMENTO;
@@ -921,6 +943,18 @@ void ciclo_cpu(
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
+            for (uint32_t i = 0; i < cantidad_segmentos; i++)
+            {
+                if (tabla_segmentos[i].id == segmento)
+                {
+                    for (uint32_t j = i; j < cantidad_segmentos - 1; j++)
+                        tabla_segmentos[j] = tabla_segmentos[j + 1];
+
+                    cantidad_segmentos--;
+                    break;
+                }
+            }
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_FREE);
             return;

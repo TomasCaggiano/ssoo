@@ -110,6 +110,7 @@ strdup("EXIT") (también heap, también debe liberarse), para que
 el contrato de "siempre liberar lo que devuelve esta función"
 sea uniforme y no haya que distinguir casos.
 */
+
 char *obtener_instruccion(uint32_t pid, uint32_t pc)
 {
     pthread_mutex_lock(&mutex_programas);
@@ -330,6 +331,43 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
     pthread_mutex_unlock(&mutex_memory_sticks);
     free(buffer);
     return estado == 0;
+}
+
+static bool comparar_huecos_por_base(void* a, void* b)
+{
+    return ((t_hueco*)a)->base < ((t_hueco*)b)->base;
+}
+
+//
+void fusionar_huecos(void)
+{
+    if (list_size(huecos_libres) <= 1)
+        return;
+
+    list_sort(huecos_libres, comparar_huecos_por_base);
+
+    int i = 0;
+
+    while (i < list_size(huecos_libres) - 1)
+    {
+        t_hueco* actual = list_get(huecos_libres, i);
+        t_hueco* siguiente = list_get(huecos_libres, i + 1);
+
+        if (actual->base + actual->tamanio == siguiente->base)
+        {
+            actual->tamanio += siguiente->tamanio;
+
+            list_remove(huecos_libres, i + 1);
+
+            free(siguiente);
+
+            // no incrementamos i para seguir intentando fusionar
+        }
+        else
+        {
+            i++;
+        }
+    }
 }
 
 void compactar_memoria()
@@ -649,9 +687,14 @@ void enviar_contexto(int fd, t_contexto *ctx)
     uint32_t cantidad = list_size(ctx->segmentos);
     send(fd, &cantidad, sizeof(uint32_t), 0);
 
+    printf("MEMORY: enviando %u segmentos\n", cantidad);
+
     for (int i = 0; i < cantidad; i++)
     {
         t_segmento *seg = list_get(ctx->segmentos, i);
+
+        printf("MEMORY: envio segmento %u base=%u limite=%u\n",
+           seg->id, seg->base, seg->limite);
 
         send(fd, &seg->id, sizeof(uint32_t), 0);
         send(fd, &seg->base, sizeof(uint32_t), 0);
@@ -677,6 +720,8 @@ void recibir_contexto(int fd, t_contexto *ctx)
 
     uint32_t cantidad;
     recv(fd, &cantidad, sizeof(uint32_t), MSG_WAITALL);
+
+    printf("MEMORY: CPU devolvio %u segmentos\n", cantidad);
 
     list_clean_and_destroy_elements(ctx->segmentos, free);
 
@@ -920,10 +965,7 @@ void dessuspender_proceso(uint32_t pid)
             {
                 t_bloque_swap *b = list_get(bloques_swap, i);
 
-                if (b->ocupado &&
-                    b->pid == pid &&
-                    b->id_segmento == seg->id &&
-                    b->indice_segmento == k)
+                if (b->ocupado && b->pid == pid && b->id_segmento == seg->id && b->indice_segmento == k)
                 {
                     bloque = b;
                     break;
@@ -1243,8 +1285,15 @@ void *atender_cliente_memory(void *arg)
 
             printf("## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
 
+            /* Enviar resultado */
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
+
+            /* Enviar el segmento creado */
+            send(fd, &seg->id, sizeof(uint32_t), 0);
+            send(fd, &seg->base, sizeof(uint32_t), 0);
+            send(fd, &seg->limite, sizeof(uint32_t), 0);
+
             break;
         }
 
@@ -1350,7 +1399,11 @@ void *atender_cliente_memory(void *arg)
             hueco->base = seg->base;
             hueco->tamanio = seg->limite;
 
+            printf("MEMORY: Hueco liberado base=%u tamaño=%u\n", hueco->base, hueco->tamanio);
+            
             list_add(huecos_libres, hueco);
+
+            fusionar_huecos();
 
             // Si después implementás fusionar_huecos(), llamala acá.
             // fusionar_huecos();
@@ -1402,7 +1455,7 @@ void *atender_cliente_memory(void *arg)
             cantidad_bloques);
 
         break;
-}   
+        }   
 
         case OP_OBTENER_MEMORY_STICKS: {
                 pthread_mutex_lock(&mutex_memory_sticks);
@@ -1439,6 +1492,47 @@ void *atender_cliente_memory(void *arg)
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
             dessuspender_proceso(pid);
+            int32_t ok = 0;
+            send(fd, &ok, sizeof(int32_t), 0);
+            break;
+        }
+
+        case OP_FINALIZAR_PROCESO: {
+
+            uint32_t pid;
+            recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
+
+            t_contexto* ctx = contexto_buscar(pid);
+            if (ctx == NULL) {
+                int32_t error = -1;
+                send(fd, &error, sizeof(int32_t), 0);
+                break;
+            }
+
+            pthread_mutex_lock(&mutex_contextos);
+            pthread_mutex_lock(&mutex_huecos);
+
+            // Liberar todos los segmentos como huecos
+            for (int i = 0; i < list_size(ctx->segmentos); i++) {
+                t_segmento* seg = list_get(ctx->segmentos, i);
+                t_hueco* hueco = malloc(sizeof(t_hueco));
+                hueco->base = seg->base;
+                hueco->tamanio = seg->limite;
+                list_add(huecos_libres, hueco);
+            }
+
+            pthread_mutex_unlock(&mutex_huecos);
+
+            // Eliminar el contexto
+            list_remove_element(contextos, ctx);
+            list_clean_and_destroy_elements(ctx->segmentos, free);
+            free(ctx->path);
+            free(ctx);
+
+            pthread_mutex_unlock(&mutex_contextos);
+
+            printf("## PID: %u - Proceso Finalizado\n", pid);
+
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
             break;
@@ -1487,9 +1581,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-
     printf("Kernel Memory escuchando en puerto 4444\n");
-
 
     while (1)
     {
@@ -1504,14 +1596,12 @@ int main(int argc, char *argv[])
             continue;
         }
 
-
         pthread_t hilo;
 
         pthread_create(&hilo, NULL, atender_cliente_memory, fd_cliente);
     
         pthread_detach(hilo);
     }
-
 
     close(fd_escucha);
 

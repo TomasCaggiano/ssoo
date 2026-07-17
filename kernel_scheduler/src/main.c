@@ -525,11 +525,27 @@ void pasar_a_block_suspendido(t_pcb* pcb)
     printf("PID %u -> BLOCKED_SUSPENDED\n", pcb->pid);
 }
 
+int avisar_finalizacion_proceso(uint32_t pid)
+{
+    int32_t op = OP_FINALIZAR_PROCESO;
+
+    send(fd_memory, &op, sizeof(int32_t), 0);
+    send(fd_memory, &pid, sizeof(uint32_t), 0);
+
+    int32_t estado;
+    recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+
+    printf("Scheduler: proceso %u finalizado en Memory\n", pid);
+
+    return estado;
+}
 
 // ==========================
 // EXIT
 // ==========================
 void pasar_a_exit(t_pcb* pcb) {
+
+    avisar_finalizacion_proceso(pcb->pid);
 
     pcb->estado = EXIT_STATE;
 
@@ -746,6 +762,8 @@ void lanzar_vigilante_quantum_si_corresponde(t_pcb* pcb) {
     pthread_create(&hilo, NULL, vigilar_quantum, arg);
     pthread_detach(hilo);
 }
+
+
 
 // ==========================
 // ESCUCHAR CPU (protocolo unificado t_cpu_return)
@@ -1060,7 +1078,7 @@ void* planificador_corto(void* arg) {
 
         printf("PLANIFICADOR_CORTO: despertó\n");
         fflush(stdout);
-        
+
         t_pcb* pcb = sacar_de_ready();
 
         if (pcb != NULL) {
