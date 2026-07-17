@@ -21,6 +21,10 @@
 
 int sigue_en_block(uint32_t pid);
 void* temporizador_suspension(void* argumento);
+void solicitar_suspension(uint32_t pid);
+void solicitar_desuspension(uint32_t pid);
+
+
 
 // ==========================
 // CONFIGURACION (leida de kernel.config)
@@ -59,6 +63,8 @@ typedef enum {
     READY,
     EXEC,
     BLOCK,
+    SUSPENDED_BLOCKED,
+    SUSPENDED_READY,
     EXIT_STATE
 } t_estado;
 
@@ -71,10 +77,31 @@ typedef struct {
     int prioridad;     // 0 en FIFO/RR; [0, cantidad_colas-1] en CMN
     char path[256];
     int cpu_asignada;  // id de la CPU que lo esta ejecutando (valido solo en EXEC)
+
+    int suspension_confirmada;
+    int io_finalizada;
+    int desuspension_solicitada;
+
 } t_pcb;
 
 t_pcb* buscar_en_block(uint32_t pid);
 void pasar_a_ready(t_pcb* pcb);
+
+t_pcb* mover_block_a_suspended_blocked(
+    uint32_t pid
+);
+
+t_pcb* mover_suspended_blocked_a_suspended_ready(
+    uint32_t pid
+);
+
+t_pcb* sacar_de_suspended_ready(
+    uint32_t pid
+);
+
+void solicitar_desuspension(uint32_t pid);
+
+
 
 // ==========================
 // COLAS
@@ -89,12 +116,20 @@ t_queue** colas_prioridad; // array de tamanio cantidad_colas
 t_list* lista_blocked;
 pthread_mutex_t mutex_blocked;
 
+t_list* lista_suspended_blocked;
+t_list* lista_suspended_ready;
+
+pthread_mutex_t mutex_suspended_blocked;
+pthread_mutex_t mutex_suspended_ready;
+
 // ==========================
 // MUTEXES
 // ==========================
 pthread_mutex_t mutex_new;
 pthread_mutex_t mutex_ready;
 pthread_mutex_t mutex_exit;
+pthread_mutex_t mutex_fd_memory;
+
 
 // ==========================
 // SEMAFOROS
@@ -102,6 +137,10 @@ pthread_mutex_t mutex_exit;
 sem_t sem_new;
 sem_t sem_ready;
 sem_t sem_cpu_libre;
+sem_t sem_proceso_creado;
+
+int32_t resultado_creacion = -1;
+uint32_t pid_creado_confirmado = 0;
 
 // ==========================
 // SOCKETS
@@ -117,6 +156,7 @@ int fd_cpu;
 int fd_io_stdin;
 int fd_io_stdout;
 int fd_io_sleep;
+
 
 // La CPU conectada le informa su id por el canal de interrupcion; lo
 // guardamos para loguear, pero como en este checkpoint manejamos una
@@ -363,6 +403,200 @@ t_pcb* buscar_en_block(uint32_t pid) {
     return encontrado;
 }
 
+t_pcb* mover_block_a_suspended_blocked(
+    uint32_t pid
+)
+{
+    t_pcb* encontrado = NULL;
+
+    pthread_mutex_lock(
+        &mutex_blocked
+    );
+
+    for(
+        int i = 0;
+        i < list_size(lista_blocked);
+        i++
+    )
+    {
+        t_pcb* pcb =
+            list_get(lista_blocked, i);
+
+        if(pcb->pid == pid)
+        {
+            encontrado =
+                list_remove(
+                    lista_blocked,
+                    i
+                );
+
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(
+        &mutex_blocked
+    );
+
+    if(encontrado == NULL)
+    {
+        return NULL;
+    }
+
+    encontrado->estado =
+        SUSPENDED_BLOCKED;
+
+    encontrado->suspension_confirmada = 0;
+    encontrado->io_finalizada = 0;
+    encontrado->desuspension_solicitada = 0;
+
+    pthread_mutex_lock(
+        &mutex_suspended_blocked
+    );
+
+    list_add(
+        lista_suspended_blocked,
+        encontrado
+    );
+
+    pthread_mutex_unlock(
+        &mutex_suspended_blocked
+    );
+
+    printf(
+        "PID %u: BLOCK -> SUSPENDED_BLOCKED\n",
+        pid
+    );
+
+    return encontrado;
+}
+
+t_pcb* mover_suspended_blocked_a_suspended_ready(
+    uint32_t pid
+)
+{
+    t_pcb* encontrado = NULL;
+    int pedir_desuspension = 0;
+
+    pthread_mutex_lock(
+        &mutex_suspended_blocked
+    );
+
+    pthread_mutex_lock(
+        &mutex_suspended_ready
+    );
+
+    for(
+        int i = 0;
+        i < list_size(lista_suspended_blocked);
+        i++
+    )
+    {
+        t_pcb* pcb =
+            list_get(
+                lista_suspended_blocked,
+                i
+            );
+
+        if(pcb->pid == pid)
+        {
+            encontrado =
+                list_remove(
+                    lista_suspended_blocked,
+                    i
+                );
+
+            break;
+        }
+    }
+
+    if(encontrado != NULL)
+    {
+        encontrado->estado =
+            SUSPENDED_READY;
+
+        encontrado->io_finalizada = 1;
+
+        if(
+            encontrado->suspension_confirmada == 1 &&
+            encontrado->desuspension_solicitada == 0
+        )
+        {
+            encontrado->desuspension_solicitada = 1;
+            pedir_desuspension = 1;
+        }
+
+        list_add(
+            lista_suspended_ready,
+            encontrado
+        );
+    }
+
+    pthread_mutex_unlock(
+        &mutex_suspended_ready
+    );
+
+    pthread_mutex_unlock(
+        &mutex_suspended_blocked
+    );
+
+    if(encontrado != NULL)
+    {
+        printf(
+            "PID %u: SUSPENDED_BLOCKED -> SUSPENDED_READY\n",
+            pid
+        );
+    }
+
+    if(pedir_desuspension == 1)
+    {
+        solicitar_desuspension(pid);
+    }
+
+    return encontrado;
+}
+
+t_pcb* sacar_de_suspended_ready(
+    uint32_t pid
+)
+{
+    t_pcb* encontrado = NULL;
+
+    pthread_mutex_lock(
+        &mutex_suspended_ready
+    );
+
+    for(
+        int i = 0;
+        i < list_size(lista_suspended_ready);
+        i++
+    )
+    {
+        t_pcb* pcb =
+            list_get(
+                lista_suspended_ready,
+                i
+            );
+
+        if(pcb->pid == pid)
+        {
+            encontrado =
+                list_remove(
+                    lista_suspended_ready,
+                    i
+                );
+
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(
+        &mutex_suspended_ready
+    );
+
+    return encontrado;
+}
+
 // ==========================
 // INIT DE ESTRUCTURAS
 // ==========================
@@ -382,8 +616,22 @@ void iniciar_mutexes() {
     pthread_mutex_init(&mutex_new, NULL);
     pthread_mutex_init(&mutex_ready, NULL);
     pthread_mutex_init(&mutex_exit, NULL);
+    pthread_mutex_init(&mutex_fd_memory, NULL);
 
     lista_blocked = list_create();
+
+    lista_suspended_blocked = list_create();
+    lista_suspended_ready = list_create();
+
+    pthread_mutex_init(
+        &mutex_suspended_blocked,
+        NULL
+    );
+
+    pthread_mutex_init(
+        &mutex_suspended_ready,
+        NULL
+    );
     pthread_mutex_init(&mutex_blocked, NULL);
 }
 
@@ -396,6 +644,7 @@ void iniciar_semaforos() {
     sem_init(&sem_new, 0, 0);
     sem_init(&sem_ready, 0, 0);
     sem_init(&sem_cpu_libre, 0, 1);
+    sem_init(&sem_proceso_creado, 0, 0);
 }
 
 void pasar_a_block(t_pcb* pcb)
@@ -470,6 +719,10 @@ t_pcb* crear_pcb(uint32_t pid, const char* path) {
     pcb->estado = NEW;
     pcb->prioridad = 0;
     pcb->cpu_asignada = -1;
+
+    pcb->suspension_confirmada = 0;
+    pcb->io_finalizada = 0;
+    pcb->desuspension_solicitada = 0;
     strncpy(pcb->path, path, sizeof(pcb->path) - 1);
     pcb->path[sizeof(pcb->path) - 1] = '\0';
 
@@ -494,9 +747,25 @@ int avisar_proceso_creado(uint32_t pid, const char* path) {
     memset(buffer_path, 0, sizeof(buffer_path));
     strncpy(buffer_path, path, sizeof(buffer_path) - 1);
 
+    pthread_mutex_lock(&mutex_fd_memory);
+
     send(fd_memory, &operacion, sizeof(int32_t), 0);
     send(fd_memory, &pid, sizeof(uint32_t), 0);
     send(fd_memory, buffer_path, sizeof(buffer_path), 0);
+
+    pthread_mutex_unlock(&mutex_fd_memory);
+
+    sem_wait(&sem_proceso_creado);
+
+    if(resultado_creacion != 0 ||pid_creado_confirmado != pid)
+    {
+    printf(
+        "ERROR: Kernel Memory no pudo crear PID %u\n",
+        pid
+    );
+
+    return -1;
+}
 
     printf("## PID %u: aviso de creacion enviado a Kernel Memory (path=%s)\n", pid, buffer_path);
 
@@ -868,13 +1137,38 @@ void* escuchar_io_individual(void* arg) {
 
         printf("IO (%s) finalizada PID %d\n", nombre, pid);
 
-        t_pcb* pcb = buscar_en_block((uint32_t) pid);
+        t_pcb* pcb = buscar_en_block(
+    (uint32_t) pid
+);
 
-        if (pcb != NULL) {
-            pasar_a_ready(pcb);
-        } else {
-            printf("WARN: IO (%s) finalizada para PID %d pero no estaba en BLOCK\n", nombre, pid);
-        }
+if(pcb != NULL)
+{
+    /*
+     * La IO terminó antes de que venciera
+     * el tiempo de suspensión.
+     */
+    pasar_a_ready(pcb);
+}
+else
+{
+    /*
+     * Puede que el proceso ya haya pasado
+     * de BLOCK a SUSPENDED_BLOCKED.
+     */
+    t_pcb* pcb_suspendido =
+        mover_suspended_blocked_a_suspended_ready(
+            (uint32_t) pid
+        );
+
+    if(pcb_suspendido == NULL)
+    {
+        printf(
+            "WARN: IO (%s) finalizada para PID %d, pero no estaba en BLOCK ni en SUSPENDED_BLOCKED\n",
+            nombre,
+            pid
+        );
+    }
+}
     }
 
     free(arg);
@@ -973,9 +1267,15 @@ void* planificador_largo(void* arg) {
             // Avisamos a Kernel Memory ANTES de pasarlo a READY: si la CPU
             // llega a pedir contexto/fetch antes de que el proceso exista
             // en Kernel Memory, va a fallar.
-            avisar_proceso_creado(pcb->pid, pcb->path);
-
+            if(
+        avisar_proceso_creado(pcb->pid,pcb->path) == 0)
+        {   
             pasar_a_ready(pcb);
+        }
+        else
+        {
+            pasar_a_exit(pcb);
+        }
         }
     }
 
@@ -1009,19 +1309,270 @@ void* planificador_corto(void* arg) {
     return NULL;
 }
 
-void* escuchar_memory(void* arg) {
-
+void* escuchar_memory(void* arg)
+{
     int32_t evento;
 
-    while (1) {
+    while(1)
+    {
+        if(
+            recv(
+                fd_memory,
+                &evento,
+                sizeof(int32_t),
+                MSG_WAITALL
+            ) <= 0
+        )
+        {
+            printf(
+                "Se perdio la conexion con Kernel Memory\n"
+            );
 
-        if (recv(fd_memory, &evento, sizeof(int32_t), MSG_WAITALL) <= 0) {
             break;
         }
 
-        if (evento == 1) {
-            printf("## BSOD detectado en MEMORY\n");
+        if(evento == 1)
+        {
+            printf(
+                "## BSOD detectado en MEMORY\n"
+            );
+
             destruir_sistema();
+        }
+        else if(evento == OP_CREAR_PROCESO)
+        {
+            recv(
+                fd_memory,
+                &pid_creado_confirmado,
+                sizeof(uint32_t),
+                MSG_WAITALL
+            );
+
+            recv(
+                fd_memory,
+                &resultado_creacion,
+                sizeof(int32_t),
+                MSG_WAITALL
+            );
+
+            printf(
+                "## Confirmacion de creacion recibida para PID %u\n",
+                pid_creado_confirmado
+            );
+
+            sem_post(&sem_proceso_creado);
+        }
+        else if(evento == OP_SUSPENDER_PROCESO)
+        {
+            uint32_t pid;
+            int32_t resultado;
+            int pedir_desuspension = 0;
+            int encontrado = 0;
+
+            recv(
+                fd_memory,
+                &pid,
+                sizeof(uint32_t),
+                MSG_WAITALL
+            );
+
+            recv(
+                fd_memory,
+                &resultado,
+                sizeof(int32_t),
+                MSG_WAITALL
+            );
+
+            if(resultado == 0)
+            {
+                /*
+                * Primero buscamos al proceso en
+                * SUSPENDED_BLOCKED.
+                */
+                pthread_mutex_lock(
+                    &mutex_suspended_blocked
+                );
+
+                for(
+                    int i = 0;
+                    i < list_size(lista_suspended_blocked);
+                    i++
+                )
+                {
+                    t_pcb* pcb =
+                        list_get(
+                            lista_suspended_blocked,
+                            i
+                        );
+
+                    if(pcb->pid == pid)
+                    {
+                        pcb->suspension_confirmada = 1;
+                        encontrado = 1;
+                        break;
+                    }
+                }
+
+                pthread_mutex_unlock(
+                    &mutex_suspended_blocked
+                );
+
+                /*
+                * Si la IO ya terminó, el proceso puede
+                * estar en SUSPENDED_READY.
+                */
+                if(encontrado == 0)
+                {
+                    pthread_mutex_lock(
+                        &mutex_suspended_ready
+                    );
+
+                    for(
+                        int i = 0;
+                        i < list_size(lista_suspended_ready);
+                        i++
+                    )
+                    {
+                        t_pcb* pcb =
+                            list_get(
+                                lista_suspended_ready,
+                                i
+                            );
+
+                        if(pcb->pid == pid)
+                        {
+                            pcb->suspension_confirmada = 1;
+
+                            if(
+                                pcb->desuspension_solicitada == 0
+                            )
+                            {
+                                pcb->desuspension_solicitada = 1;
+                                pedir_desuspension = 1;
+                            }
+
+                            encontrado = 1;
+                            break;
+                        }
+                    }
+
+                    pthread_mutex_unlock(
+                        &mutex_suspended_ready
+                    );
+                }
+
+                printf(
+                    "## Confirmacion de suspension recibida para PID %u\n",
+                    pid
+                );
+
+                if(pedir_desuspension == 1)
+                {
+                    solicitar_desuspension(pid);
+                }
+            }
+            else
+            {
+                printf(
+                    "## Error suspendiendo PID %u en Kernel Memory\n",
+                    pid
+                );
+            }
+        }
+        else if(evento == OP_DESUSPENDER_PROCESO)
+        {
+            uint32_t pid;
+            int32_t resultado;
+
+            recv(
+                fd_memory,
+                &pid,
+                sizeof(uint32_t),
+                MSG_WAITALL
+            );
+
+            recv(
+                fd_memory,
+                &resultado,
+                sizeof(int32_t),
+                MSG_WAITALL
+            );
+
+            if(resultado == 0)
+            {
+                t_pcb* pcb =
+                    sacar_de_suspended_ready(pid);
+
+                if(pcb != NULL)
+                {
+                    pcb->suspension_confirmada = 0;
+                    pcb->io_finalizada = 0;
+                    pcb->desuspension_solicitada = 0;
+
+                    printf(
+                        "## Confirmacion de desuspension recibida para PID %u\n",
+                        pid
+                    );
+
+                    printf(
+                        "PID %u: SUSPENDED_READY -> READY\n",
+                        pid
+                    );
+
+                    pasar_a_ready(pcb);
+                }
+                else
+                {
+                    printf(
+                        "WARN: Memory desuspendio PID %u, pero no estaba en SUSPENDED_READY\n",
+                        pid
+                    );
+                }
+            }
+            else
+            {
+                /*
+                * Permitimos volver a intentar la desuspensión.
+                */
+                pthread_mutex_lock(
+                    &mutex_suspended_ready
+                );
+
+                for(
+                    int i = 0;
+                    i < list_size(lista_suspended_ready);
+                    i++
+                )
+                {
+                    t_pcb* pcb =
+                        list_get(
+                            lista_suspended_ready,
+                            i
+                        );
+
+                    if(pcb->pid == pid)
+                    {
+                        pcb->desuspension_solicitada = 0;
+                        break;
+                    }
+                }
+
+                pthread_mutex_unlock(
+                    &mutex_suspended_ready
+                );
+
+                printf(
+                    "## Error desuspendiendo PID %u en Kernel Memory\n",
+                    pid
+                );
+            }
+        }
+        else
+        {
+            printf(
+                "## Evento desconocido recibido desde Memory: %d\n",
+                evento
+            );
         }
     }
 
@@ -1176,21 +1727,91 @@ int sigue_en_block(uint32_t pid)
     return encontrado;
 }
 
+void solicitar_suspension(uint32_t pid)
+{
+    int32_t operacion = OP_SUSPENDER_PROCESO;
+
+    pthread_mutex_lock(&mutex_fd_memory);
+
+    send(
+        fd_memory,
+        &operacion,
+        sizeof(int32_t),
+        0
+    );
+
+    send(
+        fd_memory,
+        &pid,
+        sizeof(uint32_t),
+        0
+    );
+
+    pthread_mutex_unlock(&mutex_fd_memory);
+
+    printf(
+        "PID %u: solicitud de suspension enviada a Kernel Memory\n",
+        pid
+    );
+}
+
+void solicitar_desuspension(uint32_t pid)
+{
+    int32_t operacion =
+        OP_DESUSPENDER_PROCESO;
+
+    pthread_mutex_lock(
+        &mutex_fd_memory
+    );
+
+    send(
+        fd_memory,
+        &operacion,
+        sizeof(int32_t),
+        0
+    );
+
+    send(
+        fd_memory,
+        &pid,
+        sizeof(uint32_t),
+        0
+    );
+
+    pthread_mutex_unlock(
+        &mutex_fd_memory
+    );
+
+    printf(
+        "PID %u: solicitud de desuspension enviada a Kernel Memory\n",
+        pid
+    );
+}
+
 void* temporizador_suspension(void* argumento)
 {
-    t_args_suspension* args = argumento;
+    t_args_suspension* args =
+        (t_args_suspension*) argumento;
+
     uint32_t pid = args->pid;
 
     free(args);
 
-    usleep(suspension_timeout_ms * 1000);
+    usleep(
+        suspension_timeout_ms * 1000
+    );
 
-    if(sigue_en_block(pid))
+    t_pcb* pcb_suspendido =
+        mover_block_a_suspended_blocked(pid);
+
+    if(pcb_suspendido != NULL)
     {
         printf(
             "PID %u supero el tiempo de suspension\n",
             pid
         );
+
+        solicitar_suspension(pid);
     }
     else
     {

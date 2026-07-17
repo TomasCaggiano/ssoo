@@ -156,6 +156,53 @@ void* atender_cliente_memory_stick(void* arg) {
     return NULL;
 }
 
+void* atender_kernel_memory(void* arg)
+{
+    t_cliente_stick* cliente =
+        (t_cliente_stick*) arg;
+
+    int fd = cliente->fd;
+    t_memory_stick* stick = cliente->stick;
+
+    free(cliente);
+
+    while(1)
+    {
+        int32_t operacion;
+
+        int recibidos = recv(
+            fd,
+            &operacion,
+            sizeof(int32_t),
+            MSG_WAITALL
+        );
+
+        if(recibidos <= 0)
+        {
+            break;
+        }
+
+        switch(operacion)
+        {
+            case OP_LEER_MEMORIA:
+                atender_lectura(fd, stick);
+                break;
+
+            case OP_ESCRIBIR_MEMORIA:
+                atender_escritura(fd, stick);
+                break;
+
+            default:
+                enviar_estado(fd, -1);
+                break;
+        }
+    }
+
+    close(fd);
+
+    return NULL;
+}
+
 int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
@@ -200,7 +247,52 @@ int main(int argc, char* argv[]) {
 
     printf("## Conectado a Kernel Memory\n");
 
-    int fd_escucha = inicServ(argv[2]);
+/*
+ * Kernel Memory también necesita enviar operaciones de
+ * lectura y escritura por la conexión que inició el Memory Stick.
+ */
+
+t_cliente_stick* cliente_kernel =
+    malloc(sizeof(t_cliente_stick));
+
+if(cliente_kernel == NULL)
+{
+    printf(
+        "No se pudo crear la estructura para Kernel Memory\n"
+    );
+
+    close(fd_kernel_memory);
+    free(stick.memoria);
+
+    return EXIT_FAILURE;
+}
+
+cliente_kernel->fd = fd_kernel_memory;
+cliente_kernel->stick = &stick;
+
+pthread_t hilo_kernel_memory;
+
+if(
+    pthread_create(
+        &hilo_kernel_memory,
+        NULL,
+        atender_kernel_memory,
+        cliente_kernel
+    ) != 0
+)
+{
+    perror("pthread_create");
+
+    close(fd_kernel_memory);
+    free(cliente_kernel);
+    free(stick.memoria);
+
+    return EXIT_FAILURE;
+}
+
+pthread_detach(hilo_kernel_memory);
+
+int fd_escucha = inicServ(argv[2]);
 
     if (fd_escucha == -1) {
         free(stick.memoria);
