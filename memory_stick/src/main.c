@@ -1,6 +1,6 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
-
+#include <commons/config.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -10,11 +10,11 @@
 #include <sys/socket.h>
 
 #define PUERTO_KERNEL_MEMORY "4444"
-#define PUERTO_MEMORY_STICK  "4447"
 
 typedef struct {
     void* memoria;
     uint32_t tamanio;
+    int memory_delay;
     pthread_mutex_t mutex;
 } t_memory_stick;
 
@@ -57,7 +57,7 @@ void atender_lectura(int fd, t_memory_stick* stick) {
     pthread_mutex_lock(&stick->mutex);
     memcpy(buffer, (char*) stick->memoria + direccion, tamanio);
     pthread_mutex_unlock(&stick->mutex);
-
+    usleep(stick->memory_delay * 1000);
     enviar_estado(fd, 0);
     send(fd, buffer, tamanio, 0);
 
@@ -92,7 +92,7 @@ void atender_escritura(int fd, t_memory_stick* stick) {
     pthread_mutex_lock(&stick->mutex);
     memcpy((char*) stick->memoria + direccion, buffer, tamanio);
     pthread_mutex_unlock(&stick->mutex);
-
+    usleep(stick->memory_delay * 1000);
     enviar_estado(fd, 0);
 
     printf("## Escritura de %u bytes\n", tamanio);
@@ -115,17 +115,9 @@ void* atender_cliente_memory_stick(void* arg) {
         return NULL;
     }
 
-    // FIX: antes se mandaba el "ok" del handshake ANTES de leer el
-    // id_cpu (cuando tipo_modulo == MODULO_CPU). Eso desincroniza el
-    // protocolo: la CPU manda tipo_modulo, despues manda id_cpu, y
-    // recien despues espera la confirmacion. Si el server confirma
-    // antes de leer id_cpu, el "ok" llega bien, pero estos 4 bytes de
-    // id_cpu quedan flotando en el socket y van a ser leidos como si
-    // fueran el siguiente "operacion" del loop principal, rompiendo
-    // todo lo que sigue.
-    //
-    // Orden correcto: leer tipo_modulo -> (si es CPU) leer id_cpu ->
-    // recien ahi mandar el ok.
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
+
     if (tipo_modulo == MODULO_CPU) {
         uint32_t id_cpu;
 
@@ -136,9 +128,6 @@ void* atender_cliente_memory_stick(void* arg) {
 
         printf("## CPU %u Conectada\n", id_cpu);
     }
-
-    int32_t ok = 0;
-    send(fd, &ok, sizeof(int32_t), 0);
 
     while (1) {
         int32_t operacion;
@@ -171,14 +160,31 @@ void* atender_cliente_memory_stick(void* arg) {
 int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
-    if (argc < 2) {
-        printf("Uso: %s <tamanio_memoria>\n", argv[0]);
-        return EXIT_FAILURE;
-    }
+    if (argc < 3) {
+    printf("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
+    return EXIT_FAILURE;
+}
 
-    t_memory_stick stick;
+char* archivo_config = argv[1];
 
-    stick.tamanio = atoi(argv[1]);
+t_memory_stick stick;
+t_config* config = config_create(archivo_config);
+
+if (config == NULL) {
+    printf("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
+    return EXIT_FAILURE;
+}
+
+char* log_level = config_get_string_value(config, "LOG_LEVEL");
+int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
+
+printf("LOG_LEVEL: %s\n", log_level);
+printf("MEMORY_DELAY: %d\n", memory_delay);
+
+stick.memory_delay = memory_delay; 
+config_destroy(config);
+
+stick.tamanio = atoi(argv[2]);
 
     if (stick.tamanio == 0) {
         printf("El tamanio de memoria debe ser mayor a 0\n");
@@ -186,12 +192,13 @@ int main(int argc, char* argv[]) {
     }
 
     stick.memoria = malloc(stick.tamanio);
-    pthread_mutex_init(&stick.mutex, NULL);
 
-    if (stick.memoria == NULL) {
-        printf("No se pudo reservar memoria\n");
-        return EXIT_FAILURE;
-    }
+if (stick.memoria == NULL) {
+    printf("No se pudo reservar memoria\n");
+    return EXIT_FAILURE;
+}
+
+pthread_mutex_init(&stick.mutex, NULL);
 
     memset(stick.memoria, 0, stick.tamanio);
 
@@ -204,11 +211,30 @@ int main(int argc, char* argv[]) {
     }
 
     handC(fd_kernel_memory, MODULO_MEMORIASTICK);
+
+
     send(fd_kernel_memory, &stick.tamanio, sizeof(uint32_t), 0);
+
+    printf("Memory Stick: tamaño enviado = %u\n", stick.tamanio);
 
     printf("## Conectado a Kernel Memory\n");
 
-    int fd_escucha = inicServ(PUERTO_MEMORY_STICK);
+uint32_t puerto_asignado;
+
+if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+    printf("No recibi puerto asignado por Kernel Memory\n");
+    free(stick.memoria);
+    close(fd_kernel_memory);
+    return EXIT_FAILURE;
+}
+
+printf("Memory Stick: puerto asignado = %u\n", puerto_asignado);
+printf("## Conectado a Kernel Memory\n");
+
+    char puerto_str[16];
+    sprintf(puerto_str, "%u", puerto_asignado);
+
+int fd_escucha = inicServ(puerto_str);
 
     if (fd_escucha == -1) {
         free(stick.memoria);
