@@ -1,6 +1,6 @@
 #include <utils/hello.h>
 #include <utils/connect.h>
-
+#include <commons/config.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -14,6 +14,7 @@
 typedef struct {
     void* memoria;
     uint32_t tamanio;
+    int memory_delay;
     pthread_mutex_t mutex;
 } t_memory_stick;
 
@@ -56,7 +57,7 @@ void atender_lectura(int fd, t_memory_stick* stick) {
     pthread_mutex_lock(&stick->mutex);
     memcpy(buffer, (char*) stick->memoria + direccion, tamanio);
     pthread_mutex_unlock(&stick->mutex);
-
+    usleep(stick->memory_delay * 1000);
     enviar_estado(fd, 0);
     send(fd, buffer, tamanio, 0);
 
@@ -91,7 +92,7 @@ void atender_escritura(int fd, t_memory_stick* stick) {
     pthread_mutex_lock(&stick->mutex);
     memcpy((char*) stick->memoria + direccion, buffer, tamanio);
     pthread_mutex_unlock(&stick->mutex);
-
+    usleep(stick->memory_delay * 1000);
     enviar_estado(fd, 0);
 
     printf("## Escritura de %u bytes\n", tamanio);
@@ -159,13 +160,31 @@ void* atender_cliente_memory_stick(void* arg) {
 int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
-    if (argc < 2) {
-    printf("Uso: %s <tamanio_memoria>\n", argv[0]);
+    if (argc < 3) {
+    printf("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
     return EXIT_FAILURE;
 }
-    t_memory_stick stick;
 
-    stick.tamanio = atoi(argv[1]);
+char* archivo_config = argv[1];
+
+t_memory_stick stick;
+t_config* config = config_create(archivo_config);
+
+if (config == NULL) {
+    printf("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
+    return EXIT_FAILURE;
+}
+
+char* log_level = config_get_string_value(config, "LOG_LEVEL");
+int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
+
+printf("LOG_LEVEL: %s\n", log_level);
+printf("MEMORY_DELAY: %d\n", memory_delay);
+
+stick.memory_delay = memory_delay; 
+config_destroy(config);
+
+stick.tamanio = atoi(argv[2]);
 
     if (stick.tamanio == 0) {
         printf("El tamanio de memoria debe ser mayor a 0\n");
@@ -173,12 +192,13 @@ int main(int argc, char* argv[]) {
     }
 
     stick.memoria = malloc(stick.tamanio);
-    pthread_mutex_init(&stick.mutex, NULL);
 
-    if (stick.memoria == NULL) {
-        printf("No se pudo reservar memoria\n");
-        return EXIT_FAILURE;
-    }
+if (stick.memoria == NULL) {
+    printf("No se pudo reservar memoria\n");
+    return EXIT_FAILURE;
+}
+
+pthread_mutex_init(&stick.mutex, NULL);
 
     memset(stick.memoria, 0, stick.tamanio);
 
