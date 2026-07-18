@@ -665,6 +665,22 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         return 4;
     }
 
+    if (strcmp(inst.opcode, "MUTEX_CREATE") == 0) {
+        return 5;
+    }
+
+    if (strcmp(inst.opcode, "MUTEX_LOCK") == 0) {
+        return 6;
+    }
+
+    if (strcmp(inst.opcode, "MUTEX_UNLOCK") == 0) {
+        return 7;
+    }
+
+    if (strcmp(inst.opcode, "INIT_PROC") == 0) {
+        return 8;
+    }
+
     return 0;
 }
 
@@ -960,6 +976,166 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_FREE);
             return;
+        }
+
+        if (resultado == 5) {
+            // MUTEX_CREATE: el Scheduler crea el mutex y devuelve ok.
+            // El proceso NO se bloquea, sigue ejecutando.
+            cpu.PC++;
+            guardar_contexto(fd_kernel_memory, pid, &cpu,
+                             tabla_segmentos, cantidad_segmentos);
+
+            t_cpu_return ret = { .pid = pid,
+                                 .motivo = MOTIVO_MUTEX_CREATE };
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_mutex sol;
+            memset(&sol, 0, sizeof(sol));
+            strncpy(sol.nombre, inst.op1, sizeof(sol.nombre) - 1);
+            send(fd_scheduler, &sol, sizeof(t_solicitud_mutex), 0);
+
+            // El Scheduler responde ok=0 y devuelve el PID para seguir.
+            int32_t ok;
+            recv(fd_scheduler, &ok, sizeof(int32_t), MSG_WAITALL);
+
+            uint32_t nuevo_pid;
+            recv(fd_scheduler, &nuevo_pid, sizeof(uint32_t), MSG_WAITALL);
+            pid = nuevo_pid;
+
+            // Recargar contexto del proceso que el Scheduler nos asignó.
+            memset(&cpu, 0, sizeof(t_cpu));
+            cantidad_segmentos = 0;
+            tam_max_segmento = 0;
+            limpiar_interrupciones_pendientes();
+
+            if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                               tabla_segmentos, &cantidad_segmentos,
+                               &tam_max_segmento) == -1) {
+                retornar_al_scheduler(fd_scheduler, pid,
+                                      MOTIVO_ERROR_CONTEXTO);
+                return;
+            }
+            continue;
+        }
+
+        if (resultado == 6) {
+            // MUTEX_LOCK: el Scheduler decide si el proceso sigue (mutex
+            // libre) o se bloquea (mutex ocupado).
+            cpu.PC++;
+            guardar_contexto(fd_kernel_memory, pid, &cpu,
+                             tabla_segmentos, cantidad_segmentos);
+
+            t_cpu_return ret = { .pid = pid,
+                                 .motivo = MOTIVO_MUTEX_LOCK };
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_mutex sol;
+            memset(&sol, 0, sizeof(sol));
+            strncpy(sol.nombre, inst.op1, sizeof(sol.nombre) - 1);
+            send(fd_scheduler, &sol, sizeof(t_solicitud_mutex), 0);
+
+            // Respuesta del Scheduler:
+            //   ok = 0 → mutex libre, el mismo proceso continúa
+            //   ok = 1 → mutex ocupado, el proceso se bloqueó;
+            //             el Scheduler nos manda otro PID a ejecutar
+            int32_t bloqueado;
+            recv(fd_scheduler, &bloqueado, sizeof(int32_t), MSG_WAITALL);
+
+            uint32_t nuevo_pid;
+            recv(fd_scheduler, &nuevo_pid, sizeof(uint32_t), MSG_WAITALL);
+            pid = nuevo_pid;
+
+            memset(&cpu, 0, sizeof(t_cpu));
+            cantidad_segmentos = 0;
+            tam_max_segmento = 0;
+            limpiar_interrupciones_pendientes();
+
+            if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                               tabla_segmentos, &cantidad_segmentos,
+                               &tam_max_segmento) == -1) {
+                retornar_al_scheduler(fd_scheduler, pid,
+                                      MOTIVO_ERROR_CONTEXTO);
+                return;
+            }
+            continue;
+        }
+
+        if (resultado == 7) {
+            // MUTEX_UNLOCK: el Scheduler libera el mutex, posiblemente
+            // desbloquea un proceso en espera (con herencia de prioridad
+            // resuelta del lado Scheduler), y devuelve el PID a ejecutar.
+            cpu.PC++;
+            guardar_contexto(fd_kernel_memory, pid, &cpu,
+                             tabla_segmentos, cantidad_segmentos);
+
+            t_cpu_return ret = { .pid = pid,
+                                 .motivo = MOTIVO_MUTEX_UNLOCK };
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_mutex sol;
+            memset(&sol, 0, sizeof(sol));
+            strncpy(sol.nombre, inst.op1, sizeof(sol.nombre) - 1);
+            send(fd_scheduler, &sol, sizeof(t_solicitud_mutex), 0);
+
+            int32_t ok;
+            recv(fd_scheduler, &ok, sizeof(int32_t), MSG_WAITALL);
+
+            uint32_t nuevo_pid;
+            recv(fd_scheduler, &nuevo_pid, sizeof(uint32_t), MSG_WAITALL);
+            pid = nuevo_pid;
+
+            memset(&cpu, 0, sizeof(t_cpu));
+            cantidad_segmentos = 0;
+            tam_max_segmento = 0;
+            limpiar_interrupciones_pendientes();
+
+            if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                               tabla_segmentos, &cantidad_segmentos,
+                               &tam_max_segmento) == -1) {
+                retornar_al_scheduler(fd_scheduler, pid,
+                                      MOTIVO_ERROR_CONTEXTO);
+                return;
+            }
+            continue;
+        }
+
+        if (resultado == 8) {
+            // INIT_PROC: el Scheduler crea el proceso hijo y encola en NEW.
+            // El proceso padre sigue ejecutando.
+            cpu.PC++;
+            guardar_contexto(fd_kernel_memory, pid, &cpu,
+                             tabla_segmentos, cantidad_segmentos);
+
+            t_cpu_return ret = { .pid = pid,
+                                 .motivo = MOTIVO_INIT_PROC };
+            send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+            t_solicitud_init_proc sol;
+            memset(&sol, 0, sizeof(sol));
+            strncpy(sol.path, inst.op1, sizeof(sol.path) - 1);
+            sol.prioridad = atoi(inst.op2);
+            send(fd_scheduler, &sol, sizeof(t_solicitud_init_proc), 0);
+
+            int32_t ok;
+            recv(fd_scheduler, &ok, sizeof(int32_t), MSG_WAITALL);
+
+            uint32_t nuevo_pid;
+            recv(fd_scheduler, &nuevo_pid, sizeof(uint32_t), MSG_WAITALL);
+            pid = nuevo_pid;
+
+            memset(&cpu, 0, sizeof(t_cpu));
+            cantidad_segmentos = 0;
+            tam_max_segmento = 0;
+            limpiar_interrupciones_pendientes();
+
+            if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                               tabla_segmentos, &cantidad_segmentos,
+                               &tam_max_segmento) == -1) {
+                retornar_al_scheduler(fd_scheduler, pid,
+                                      MOTIVO_ERROR_CONTEXTO);
+                return;
+            }
+            continue;
         }
 
         if (resultado == 0) {

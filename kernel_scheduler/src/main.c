@@ -63,6 +63,7 @@ typedef struct {
     uint32_t pid;
     t_estado estado;
     int prioridad;     // 0 en FIFO/RR; [0, cantidad_colas-1] en CMN
+    int prioridad_heredada;  // -1 si no heredó; >= 0 si heredó de otro proceso
     char path[256];
     int cpu_asignada;  // id de la CPU que lo esta ejecutando (valido solo en EXEC)
 } t_pcb;
@@ -93,6 +94,19 @@ pthread_mutex_t mutex_ready;
 pthread_mutex_t mutex_ready_suspendido;
 pthread_mutex_t mutex_block_suspendido;
 pthread_mutex_t mutex_exit;
+
+// ==========================
+// MUTEXES DEL SISTEMA
+// ==========================
+typedef struct {
+    char     nombre[32];
+    int      pid_duenio;    // -1 si libre
+    t_list*  cola_espera;   // t_pcb* bloqueados esperando este mutex
+} t_mutex_sistema;
+
+t_list*         mutexes_sistema;
+pthread_mutex_t mutex_mutexes_sistema;
+
 
 // ==========================
 // SEMAFOROS
@@ -304,6 +318,9 @@ void iniciar_mutexes() {
 
     lista_blocked = list_create();
     pthread_mutex_init(&mutex_blocked, NULL);
+
+    mutexes_sistema = list_create();
+    pthread_mutex_init(&mutex_mutexes_sistema, NULL);
 }
 
 void destruir_sistema() {
@@ -363,6 +380,7 @@ t_pcb* crear_pcb(uint32_t pid, const char* path) {
     pcb->pid = pid;
     pcb->estado = NEW;
     pcb->prioridad = 0;
+    pcb->prioridad_heredada = -1;
     pcb->cpu_asignada = -1;
     strncpy(pcb->path, path, sizeof(pcb->path) - 1);
     pcb->path[sizeof(pcb->path) - 1] = '\0';
@@ -763,6 +781,71 @@ void lanzar_vigilante_quantum_si_corresponde(t_pcb* pcb) {
     pthread_detach(hilo);
 }
 
+t_mutex_sistema* buscar_mutex(const char* nombre) {
+    for (int i = 0; i < list_size(mutexes_sistema); i++) {
+        t_mutex_sistema* m = list_get(mutexes_sistema, i);
+        if (strcmp(m->nombre, nombre) == 0) return m;
+    }
+    return NULL;
+}
+
+t_pcb* buscar_pcb_por_pid(uint32_t pid) {
+    // Busca en todas las colas
+    pthread_mutex_lock(&mutex_exec);
+    if (exec_actual && exec_actual->pid == pid) {
+        t_pcb* r = exec_actual;
+        pthread_mutex_unlock(&mutex_exec);
+        return r;
+    }
+    pthread_mutex_unlock(&mutex_exec);
+
+    pthread_mutex_lock(&mutex_blocked);
+    for (int i = 0; i < list_size(lista_blocked); i++) {
+        t_pcb* p = list_get(lista_blocked, i);
+        if (p->pid == pid) {
+            pthread_mutex_unlock(&mutex_blocked);
+            return p;
+        }
+    }
+    pthread_mutex_unlock(&mutex_blocked);
+
+    pthread_mutex_lock(&mutex_ready);
+    for (int i = 0; i < cantidad_colas; i++) {
+        // queue no tiene iterador directo; usamos list interno si aplica
+        // simplificamos: buscamos solo en blocked y exec que es donde
+        // puede estar el dueño de un mutex
+    }
+    pthread_mutex_unlock(&mutex_ready);
+
+    return NULL;
+}
+
+// Aplica herencia de prioridad: si el solicitante tiene mayor prioridad
+// (número menor) que el dueño actual, el dueño hereda temporalmente.
+void aplicar_herencia(t_mutex_sistema* m, t_pcb* solicitante) {
+    t_pcb* duenio = buscar_pcb_por_pid((uint32_t) m->pid_duenio);
+    if (duenio == NULL) return;
+
+    if (solicitante->prioridad < duenio->prioridad) {
+        if (duenio->prioridad_heredada == -1) {
+            duenio->prioridad_heredada = duenio->prioridad; // guardar original
+        }
+        duenio->prioridad = solicitante->prioridad;
+
+        printf("[HERENCIA] PID %u hereda prioridad %d de PID %u\n",
+               duenio->pid, duenio->prioridad, solicitante->pid);
+    }
+}
+
+// Restaura la prioridad original del dueño tras liberar el mutex.
+void restaurar_prioridad(t_pcb* pcb) {
+    if (pcb->prioridad_heredada != -1) {
+        printf("[HERENCIA] PID %u restaura prioridad %d -> %d\n",
+               pcb->pid, pcb->prioridad, pcb->prioridad_heredada);
+        pcb->prioridad = pcb->prioridad_heredada;
+        pcb->prioridad_heredada = -1;
+    }
+}
 
 
 // ==========================
@@ -898,6 +981,188 @@ void* escuchar_cpu(void* arg) {
                 pasar_a_ready(pcb);
                 sem_post(&sem_cpu_libre);
                 break;
+
+            case MOTIVO_MUTEX_CREATE: {
+                t_solicitud_mutex sol;
+                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+
+                pthread_mutex_lock(&mutex_mutexes_sistema);
+
+                t_mutex_sistema* m = buscar_mutex(sol.nombre);
+                if (m == NULL) {
+                    m = malloc(sizeof(t_mutex_sistema));
+                    strncpy(m->nombre, sol.nombre, sizeof(m->nombre) - 1);
+                    m->pid_duenio = -1;
+                    m->cola_espera = list_create();
+                    list_add(mutexes_sistema, m);
+                    printf("[MUTEX] Creado mutex '%s'\n", sol.nombre);
+                } else {
+                    printf("[MUTEX] Mutex '%s' ya existe, ignorando\n",
+                           sol.nombre);
+                }
+
+                pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                // El proceso sigue ejecutando: respondemos ok y le
+                // devolvemos su propio PID.
+                int32_t ok = 0;
+                send(fd_cpu, &ok, sizeof(int32_t), 0);
+                send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+
+                // No liberamos sem_cpu_libre: la CPU sigue con el mismo proceso.
+                break;
+            }
+
+            case MOTIVO_MUTEX_LOCK: {
+                t_solicitud_mutex sol;
+                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+
+                pthread_mutex_lock(&mutex_mutexes_sistema);
+                t_mutex_sistema* m = buscar_mutex(sol.nombre);
+                pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                if (m == NULL) {
+                    printf("[MUTEX] ERROR: LOCK sobre mutex inexistente '%s'\n",
+                           sol.nombre);
+                    // Tratamos como si fuera libre para no trabar la CPU
+                    int32_t bloqueado = 0;
+                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
+                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    break;
+                }
+
+                pthread_mutex_lock(&mutex_mutexes_sistema);
+
+                if (m->pid_duenio == -1) {
+                    // Mutex libre: el proceso lo toma y sigue ejecutando
+                    m->pid_duenio = (int) pcb->pid;
+                    pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                    printf("[MUTEX] PID %u tomo '%s'\n", pcb->pid, sol.nombre);
+
+                    int32_t bloqueado = 0;
+                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
+                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    // No liberamos sem_cpu_libre
+                } else {
+                    // Mutex ocupado: el proceso se bloquea
+                    list_add(m->cola_espera, pcb);
+
+                    // Aplicar herencia de prioridad al dueño actual
+                    aplicar_herencia(m, pcb);
+
+                    pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                    printf("[MUTEX] PID %u bloqueado esperando '%s' (dueño: PID %d)\n",
+                           pcb->pid, sol.nombre, m->pid_duenio);
+
+                    pasar_a_block(pcb);
+
+                    // La CPU necesita un nuevo proceso para ejecutar
+                    int32_t bloqueado = 1;
+                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
+
+                    // Sacamos un proceso de READY para mandárselo a la CPU
+                    sem_wait(&sem_ready);
+                    t_pcb* siguiente = sacar_de_ready();
+
+                    if (siguiente != NULL) {
+                        pthread_mutex_lock(&mutex_exec);
+                        exec_actual = siguiente;
+                        siguiente->estado = EXEC;
+                        siguiente->cpu_asignada = (int) id_cpu_conectada;
+                        pthread_mutex_unlock(&mutex_exec);
+
+                        send(fd_cpu, &siguiente->pid, sizeof(uint32_t), 0);
+                        lanzar_vigilante_quantum_si_corresponde(siguiente);
+                    } else {
+                        // No hay procesos listos: mandamos el mismo PID
+                        // (la CPU lo recargará y quedará esperando)
+                        pthread_mutex_lock(&mutex_exec);
+                        exec_actual = pcb;
+                        pthread_mutex_unlock(&mutex_exec);
+                        send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    }
+                }
+                break;
+            }
+
+            case MOTIVO_MUTEX_UNLOCK: {
+                t_solicitud_mutex sol;
+                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+
+                pthread_mutex_lock(&mutex_mutexes_sistema);
+                t_mutex_sistema* m = buscar_mutex(sol.nombre);
+
+                if (m == NULL || m->pid_duenio != (int) pcb->pid) {
+                    pthread_mutex_unlock(&mutex_mutexes_sistema);
+                    printf("[MUTEX] ERROR: UNLOCK invalido sobre '%s' por PID %u\n",
+                           sol.nombre, pcb->pid);
+                    int32_t ok = 0;
+                    send(fd_cpu, &ok, sizeof(int32_t), 0);
+                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    break;
+                }
+
+                // Restaurar prioridad del dueño antes de liberar
+                restaurar_prioridad(pcb);
+
+                if (list_size(m->cola_espera) > 0) {
+                    // Hay procesos esperando: el primero toma el mutex
+                    t_pcb* siguiente_duenio = list_remove(m->cola_espera, 0);
+                    m->pid_duenio = (int) siguiente_duenio->pid;
+                    pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                    printf("[MUTEX] PID %u libero '%s', lo toma PID %u\n",
+                           pcb->pid, sol.nombre, siguiente_duenio->pid);
+
+                    // Sacar de blocked y pasar a ready
+                    sacar_de_block(siguiente_duenio);
+                    pasar_a_ready(siguiente_duenio);
+                } else {
+                    // Nadie esperaba: el mutex queda libre
+                    m->pid_duenio = -1;
+                    pthread_mutex_unlock(&mutex_mutexes_sistema);
+
+                    printf("[MUTEX] PID %u libero '%s' (nadie esperaba)\n",
+                           pcb->pid, sol.nombre);
+                }
+
+                // El proceso que hizo UNLOCK sigue ejecutando
+                int32_t ok = 0;
+                send(fd_cpu, &ok, sizeof(int32_t), 0);
+                send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                // No liberamos sem_cpu_libre
+                break;
+            }
+
+            case MOTIVO_INIT_PROC: {
+                t_solicitud_init_proc sol;
+                recv(fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
+
+                printf("[INIT_PROC] PID %u crea proceso '%s' con prioridad %d\n",
+                       pcb->pid, sol.path, sol.prioridad);
+
+                // Asignar nuevo PID (usamos un contador global)
+                static uint32_t proximo_pid_global = 100; // arranca lejos de los procesos manuales
+                uint32_t nuevo_pid = proximo_pid_global++;
+
+                t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
+                hijo->prioridad = sol.prioridad;
+
+                pthread_mutex_lock(&mutex_new);
+                queue_push(cola_new, hijo);
+                pthread_mutex_unlock(&mutex_new);
+
+                sem_post(&sem_new);
+
+                // El proceso padre sigue ejecutando
+                int32_t ok = 0;
+                send(fd_cpu, &ok, sizeof(int32_t), 0);
+                send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                // No liberamos sem_cpu_libre
+                break;
+            }
 
             default:
                 printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);

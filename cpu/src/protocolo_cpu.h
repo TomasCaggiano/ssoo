@@ -29,8 +29,23 @@ typedef enum {
     MOTIVO_MEM_FREE,           // MEM_FREE ya resuelto por la CPU contra Kernel Memory: vuelve a READY
     MOTIVO_INTERRUPTED,        // la CPU fue interrumpida (desalojo / fin de quantum): vuelve a READY
     MOTIVO_ERROR_CONTEXTO,     // no se pudo pedir el contexto a Kernel Memory
-    MOTIVO_ERROR_FETCH         // no se pudo hacer fetch de instruccion
+    MOTIVO_ERROR_FETCH,         // no se pudo hacer fetch de instruccion
+    MOTIVO_MUTEX_CREATE,   // ← nuevo
+    MOTIVO_MUTEX_LOCK,     // ← nuevo
+    MOTIVO_MUTEX_UNLOCK,   // ← nuevo
+    MOTIVO_INIT_PROC       // ← nuevo
 } t_motivo_retorno;
+
+// Paquete extra que la CPU manda después de MOTIVO_MUTEX_*
+typedef struct {
+    char nombre[32];
+} t_solicitud_mutex;
+
+// Paquete extra que la CPU manda después de MOTIVO_INIT_PROC
+typedef struct {
+    char path[256];
+    int  prioridad;
+} t_solicitud_init_proc;
 
 typedef struct {
     uint32_t pid;
