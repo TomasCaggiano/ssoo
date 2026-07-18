@@ -9,7 +9,8 @@
 #include <stdbool.h>
 #include <sys/socket.h>
 #include <commons/collections/list.h>
-
+#include <commons/log.h>
+#include <errno.h>
 #define MAX_LINE 128
 
 // CheckPoint 3
@@ -27,7 +28,7 @@ typedef struct {
 
 t_list *programas;
 pthread_mutex_t mutex_programas;
-
+t_log* logger;
 typedef struct
 {
     uint32_t base;
@@ -114,8 +115,8 @@ void leer_config(const char *path_config)
     FILE *f = fopen(path_config, "r");
 
     if (!f) {
-        printf("ADVERTENCIA: no se pudo abrir %s, uso valores por defecto\n",
-               path_config);
+         log_error(logger,"No se pudo abrir el archivo de configuración '%s': %s",
+                  path_config,strerror(errno));
         return;
     }
 
@@ -230,22 +231,24 @@ void destruir_programa(t_programa *p)
 void cargar_programa_en_memoria(uint32_t pid, char *path)
 {
       // Construir path completo: scripts_basepath + "/" + nombre_archivo
-    char path_completo[768];
-    snprintf(path_completo, sizeof(path_completo), "%s/%s",
-             scripts_basepath, path);
-    printf("MEMORY: intentando abrir '%s'\n", path);   // ← agregá esto
     t_programa *prog = malloc(sizeof(t_programa));
-    prog->pid = pid;
-    prog->instrucciones = list_create();
+prog->pid = pid;
+prog->instrucciones = list_create();
 
-    FILE *f = fopen(path, "r");
-    if (!f)
-    {
-        perror("fopen");
-        list_destroy(prog->instrucciones);
-        free(prog);
-        return;
-    }
+printf("MEMORY: intentando abrir '%s'\n", path);
+
+FILE *f = fopen(path, "r");
+
+if (!f)
+{
+    log_error(logger,
+              "No se pudo abrir el archivo '%s': %s",
+              path,
+              strerror(errno));
+    list_destroy(prog->instrucciones);
+    free(prog);
+    return;
+}
 
     printf("MEMORY: archivo abierto OK, leyendo instrucciones\n");  // ← y esto
 
@@ -444,9 +447,7 @@ void compactar_memoria()
                     nueva_base,
                     seg->limite))
             {
-                printf("## ERROR: fallo la migracion fisica del segmento %u (PID %u)\n",
-                       seg->id,
-                       ctx->pid);
+                log_error(logger,"Falló la migración física del segmento %u (PID %u)",seg->id,ctx->pid);
 
                 pthread_mutex_unlock(&mutex_huecos);
                 pthread_mutex_unlock(&mutex_contextos);
@@ -698,7 +699,8 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
 
         send(stick->fd, &escribir, sizeof(uint32_t), 0);
 
-        send(stick->fd,buffer+offset, escribir, 0);
+        send(stick->fd,
+(char*)buffer + offset,escribir,0);
 
         recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
 
@@ -868,7 +870,7 @@ void suspender_proceso(uint32_t pid)
 
         if (bloque_inicio == -1)
         {
-            printf("## ERROR: No hay espacio en SWAP para PID %u\n", pid);
+            log_error(logger,"No hay espacio en SWAP para PID %u",pid);
             continue;
         }
 
@@ -1101,12 +1103,12 @@ void *atender_cliente_memory(void *arg)
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
 
     if (tipo_modulo == MODULO_CPU) {
-        printf("## CPU Conectada - FD: %d\n", fd);
+        log_info(logger, "## CPU Conectada - FD: %d", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
     else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
-        printf("## Kernel Scheduler Conectado - FD del socket: %d\n", fd);
+        log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
@@ -1143,17 +1145,17 @@ void *atender_cliente_memory(void *arg)
 
         pthread_mutex_lock(&mutex_huecos);
         list_add(huecos_libres, hueco);
+        fusionar_huecos();
         pthread_mutex_unlock(&mutex_huecos);
         pthread_mutex_unlock(&mutex_memory_sticks);
 
         send(fd, &puerto_asignado, sizeof(uint32_t), 0);
 
-        printf("## Memory Stick de %u bytes Conectada - Puerto: %u\n",
-            tamanio_stick, puerto_asignado);
+        log_info(logger,"## Memory Stick de %u bytes Conectada - Puerto: %u",tamanio_stick,puerto_asignado);
     }
     else if (tipo_modulo == MODULO_SWAP) {
         fd_swap = fd;
-        printf("## SWAP Conectado - FD: %d\n", fd);
+        log_info(logger, "## SWAP Conectado - FD: %d", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
@@ -1165,7 +1167,7 @@ void *atender_cliente_memory(void *arg)
         if (r <= 0)
             break;
 
-        printf("MEMORY: operacion recibida = %d\n", operacion);
+        log_debug(logger, "Operación recibida = %d", operacion);
 
         switch (operacion)
         {
@@ -1352,7 +1354,7 @@ void *atender_cliente_memory(void *arg)
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
 
-            printf("MEMORY: PID solicitado = %u\n", pid);
+            log_debug(logger, "PID solicitado = %u", pid);
 
             t_contexto *ctx = contexto_buscar(pid);
 
@@ -1364,7 +1366,7 @@ void *atender_cliente_memory(void *arg)
                 break;
             }
 
-            printf("MEMORY: CONTEXTO ENCONTRADO\n");
+            log_debug(logger, "Contexto encontrado");
 
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
@@ -1376,7 +1378,7 @@ void *atender_cliente_memory(void *arg)
 
         case OP_GUARDAR_CONTEXTO:
         {
-            printf("MEMORY: entrando a OP_GUARDAR_CONTEXTO\n");
+            log_debug(logger, "Entrando a OP_GUARDAR_CONTEXTO");
 
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
@@ -1603,12 +1605,17 @@ void *atender_cliente_memory(void *arg)
 int main(int argc, char *argv[])
 {
     saludar("kernel_memory");
+    logger = log_create("kernel_memory.log", "KERNEL_MEMORY", true, LOG_LEVEL_INFO);
 
+if (logger == NULL) {
+    printf("No se pudo crear el logger\n");
+    return EXIT_FAILURE;
+}
     if (argc < 2) {
-        printf("Uso: %s <path_config>\n", argv[0]);
-        printf("Ejemplo: %s kernel_memory.config\n", argv[0]);
+        log_error(logger, "Uso: %s <path_config>", argv[0]);
         return EXIT_FAILURE;
     }
+
 
     leer_config(argv[1]);
 
@@ -1636,8 +1643,8 @@ int main(int argc, char *argv[])
         printf("Error iniciando servidor\n");
         return EXIT_FAILURE;
     }
-
-    printf("Kernel Memory escuchando en puerto 4444\n");
+log_info(logger, "Kernel Memory escuchando en puerto 4444");
+    
 
     while (1)
     {
@@ -1660,6 +1667,6 @@ int main(int argc, char *argv[])
     }
     
     close(fd_escucha);
-
+    log_destroy(logger);
     return EXIT_SUCCESS;
 }

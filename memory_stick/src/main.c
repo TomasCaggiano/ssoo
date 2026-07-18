@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
-
+#include <commons/log.h>
 #define PUERTO_KERNEL_MEMORY "4444"
 
 typedef struct {
@@ -21,6 +21,7 @@ typedef struct {
 typedef struct {
     int fd;
     t_memory_stick* stick;
+    t_log* logger;
 } t_cliente_stick;
 
 int rango_valido(t_memory_stick* stick, uint32_t direccion, uint32_t tamanio) {
@@ -36,7 +37,7 @@ void enviar_estado(int fd, int32_t estado) {
     send(fd, &estado, sizeof(int32_t), 0);
 }
 
-void atender_lectura(int fd, t_memory_stick* stick) {
+void atender_lectura(int fd, t_memory_stick* stick, t_log* logger) {
     uint32_t direccion;
     uint32_t tamanio;
 
@@ -61,12 +62,12 @@ void atender_lectura(int fd, t_memory_stick* stick) {
     enviar_estado(fd, 0);
     send(fd, buffer, tamanio, 0);
 
-    printf("## Lectura de %u bytes\n", tamanio);
+    log_info(logger, "## Lectura de %u bytes", tamanio);
 
     free(buffer);
 }
 
-void atender_escritura(int fd, t_memory_stick* stick) {
+void atender_escritura(int fd, t_memory_stick* stick, t_log* logger) {
     uint32_t direccion;
     uint32_t tamanio;
 
@@ -95,14 +96,14 @@ void atender_escritura(int fd, t_memory_stick* stick) {
     usleep(stick->memory_delay * 1000);
     enviar_estado(fd, 0);
 
-    printf("## Escritura de %u bytes\n", tamanio);
+    log_info(logger, "## Escritura de %u bytes", tamanio);
 
     free(buffer);
 }
 
 void* atender_cliente_memory_stick(void* arg) {
     t_cliente_stick* cliente = (t_cliente_stick*) arg;
-
+    t_log* logger = cliente->logger;
     int fd = cliente->fd;
     t_memory_stick* stick = cliente->stick;
 
@@ -126,7 +127,7 @@ void* atender_cliente_memory_stick(void* arg) {
             return NULL;
         }
 
-        printf("## CPU %u Conectada\n", id_cpu);
+        log_info(logger, "## CPU %u Conectada", id_cpu);
     }
 
     while (1) {
@@ -140,11 +141,11 @@ void* atender_cliente_memory_stick(void* arg) {
 
         switch (operacion) {
             case OP_LEER_MEMORIA:
-                atender_lectura(fd, stick);
+                atender_lectura(fd, stick, logger);
                 break;
 
             case OP_ESCRIBIR_MEMORIA:
-                atender_escritura(fd, stick);
+                atender_escritura(fd, stick, logger);
                 break;
 
             default:
@@ -177,9 +178,15 @@ if (config == NULL) {
 
 char* log_level = config_get_string_value(config, "LOG_LEVEL");
 int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
+t_log* logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level_from_string(log_level));
 
-printf("LOG_LEVEL: %s\n", log_level);
-printf("MEMORY_DELAY: %d\n", memory_delay);
+if (logger == NULL) {
+    printf("No se pudo crear el logger\n");
+    config_destroy(config);
+    return EXIT_FAILURE;
+}
+log_info(logger, "LOG_LEVEL: %s", log_level);
+log_info(logger, "MEMORY_DELAY: %d", memory_delay);
 
 stick.memory_delay = memory_delay; 
 config_destroy(config);
@@ -187,14 +194,14 @@ config_destroy(config);
 stick.tamanio = atoi(argv[2]);
 
     if (stick.tamanio == 0) {
-        printf("El tamanio de memoria debe ser mayor a 0\n");
+        log_error(logger, "El tamaño de memoria debe ser mayor a 0");
         return EXIT_FAILURE;
     }
 
     stick.memoria = malloc(stick.tamanio);
 
 if (stick.memoria == NULL) {
-    printf("No se pudo reservar memoria\n");
+    log_error(logger, "No se pudo reservar memoria");
     return EXIT_FAILURE;
 }
 
@@ -205,7 +212,7 @@ pthread_mutex_init(&stick.mutex, NULL);
     int fd_kernel_memory = creaConex("127.0.0.1", PUERTO_KERNEL_MEMORY);
 
     if (fd_kernel_memory == -1) {
-        printf("No se pudo conectar a Kernel Memory\n");
+        log_error(logger, "No se pudo conectar a Kernel Memory");
         free(stick.memoria);
         return EXIT_FAILURE;
     }
@@ -215,21 +222,21 @@ pthread_mutex_init(&stick.mutex, NULL);
 
     send(fd_kernel_memory, &stick.tamanio, sizeof(uint32_t), 0);
 
-    printf("Memory Stick: tamaño enviado = %u\n", stick.tamanio);
+    log_info(logger, "Memory Stick: tamaño enviado = %u", stick.tamanio);
 
-    printf("## Conectado a Kernel Memory\n");
+    log_info(logger, "## Conectado a Kernel Memory");
 
 uint32_t puerto_asignado;
 
 if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-    printf("No recibi puerto asignado por Kernel Memory\n");
+    log_error(logger, "No se recibió puerto asignado por Kernel Memory");
     free(stick.memoria);
     close(fd_kernel_memory);
     return EXIT_FAILURE;
 }
 
-printf("Memory Stick: puerto asignado = %u\n", puerto_asignado);
-printf("## Conectado a Kernel Memory\n");
+log_info(logger, "Memory Stick: puerto asignado = %u", puerto_asignado);
+log_info(logger, "## Conectado a Kernel Memory");
 
     char puerto_str[16];
     sprintf(puerto_str, "%u", puerto_asignado);
@@ -246,7 +253,7 @@ int fd_escucha = inicServ(puerto_str);
         int fd_cliente = accept(fd_escucha, NULL, NULL);
 
         if (fd_cliente == -1) {
-            perror("accept");
+            log_error(logger, "Error en accept");
             continue;
         }
 
@@ -259,11 +266,11 @@ int fd_escucha = inicServ(puerto_str);
 
         cliente->fd = fd_cliente;
         cliente->stick = &stick;
-
+        cliente->logger = logger;
         pthread_t hilo;
 
         if (pthread_create(&hilo, NULL, atender_cliente_memory_stick, cliente) != 0) {
-            perror("pthread_create");
+            log_error(logger, "Error creando hilo");
             close(fd_cliente);
             free(cliente);
             continue;
@@ -275,6 +282,6 @@ int fd_escucha = inicServ(puerto_str);
     close(fd_kernel_memory);
     free(stick.memoria);
     pthread_mutex_destroy(&stick.mutex);
-
+    log_destroy(logger);
     return EXIT_SUCCESS;
 }
