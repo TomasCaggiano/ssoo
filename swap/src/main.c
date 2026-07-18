@@ -3,11 +3,11 @@
 #include <unistd.h>
 #include <utils/connect.h>
 #include <commons/config.h>
-
+#include <commons/log.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-
+t_log* logger;
 void inicializar_swap(char* path, int size);
 
 void escribir_bloque(uint32_t numero_bloque, void* buffer);
@@ -25,16 +25,6 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    int fd_conexion = creaConex("127.0.0.1", "4444");
-
-    if(fd_conexion == -1){
-        printf("No se pudo conectar con Kernel Memory\n");
-        return 1;
-    }
-
-    handC(fd_conexion, MODULO_SWAP);
-
-    printf("Handshake exitoso\n");
 
     t_config* config = config_create(argv[1]);
 
@@ -43,15 +33,51 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+
+    char* nivel = config_get_string_value(config, "LOG_LEVEL");
+
+    logger = log_create(
+        "swap.log",
+        "SWAP",
+        true,
+        log_level_from_string(nivel)
+    );
+
+
+    if(logger == NULL){
+        printf("No se pudo crear el logger\n");
+        config_destroy(config);
+        return 1;
+    }
+
+
+    log_info(logger, "SWAP iniciado");
+
+
+    int fd_conexion = creaConex("127.0.0.1", "4444");
+
+    if(fd_conexion == -1){
+        log_error(logger, "No se pudo conectar con Kernel Memory");
+        log_destroy(logger);
+        config_destroy(config);
+        return 1;
+    }
+
+    handC(fd_conexion, MODULO_SWAP);
+
+    log_info(logger, "Handshake exitoso con Kernel Memory");
+
+
+
     char* path = config_get_string_value(config, "SWAP_FILE_PATH");
     int swap_size = config_get_int_value(config, "SWAP_FILE_SIZE");
     int block_size = config_get_int_value(config, "BLOCK_SIZE"); 
 
     block_size_global = block_size;  
 
-    printf("PATH: %s\n", path);
-    printf("SWAP_SIZE: %d\n", swap_size);
-    printf("BLOCK_SIZE: %d\n", block_size);
+    log_info(logger, "PATH: %s", path);
+    log_info(logger, "SWAP_SIZE: %d", swap_size);
+    log_info(logger, "BLOCK_SIZE: %d", block_size);
 
     inicializar_swap(path, swap_size);
 
@@ -66,7 +92,7 @@ int main(int argc, char* argv[])
 
     
 
-    printf("Información de SWAP enviada\n");
+    log_info(logger, "Información de SWAP enviada a Kernel Memory");
 
     while(1){   
     int32_t operacion;
@@ -74,7 +100,7 @@ int main(int argc, char* argv[])
     int r = recv(fd_conexion, &operacion, sizeof(int32_t), MSG_WAITALL);
 
     if(r <= 0){
-        printf("Kernel Memory desconectado\n");
+        log_warning(logger, "Kernel Memory desconectado");
         break;
     }
 
@@ -87,7 +113,10 @@ int main(int argc, char* argv[])
             recv(fd_conexion, &numero_bloque, sizeof(uint32_t), MSG_WAITALL);
 
             void* buffer = malloc(block_size_global);
-
+            if(buffer == NULL){
+          log_error(logger, "No se pudo reservar memoria para buffer");
+          break;
+            }
             recv(fd_conexion, buffer, block_size_global, MSG_WAITALL);
 
             escribir_bloque(numero_bloque, buffer);
@@ -107,7 +136,10 @@ int main(int argc, char* argv[])
             recv(fd_conexion, &numero_bloque, sizeof(uint32_t), MSG_WAITALL);
 
             void* buffer = malloc(block_size_global);
-
+            if(buffer == NULL){
+            log_error(logger, "No se pudo reservar memoria para buffer");
+            break;
+                }           
             leer_bloque(numero_bloque, buffer);
 
             send(fd_conexion, buffer, block_size_global, 0);
@@ -118,14 +150,15 @@ int main(int argc, char* argv[])
         }
 
         default:
-            printf("Operacion desconocida: %d\n", operacion);
+            log_error(logger, "Operacion desconocida: %d", operacion);
             break;
     }
 }
 
     config_destroy(config);
     fclose(archivo_swap);
-
+    close(fd_conexion);
+    log_destroy(logger);
     return 0;
 }
 
@@ -134,7 +167,7 @@ void inicializar_swap(char* path, int size)
     archivo_swap = fopen(path, "w+b");
 
     if(archivo_swap == NULL){
-        perror("Error creando archivo swap");
+        log_error(logger, "Error creando archivo swap");
         exit(EXIT_FAILURE);
     }
 
@@ -142,8 +175,8 @@ void inicializar_swap(char* path, int size)
     fputc('\0', archivo_swap);
     fflush(archivo_swap);
 
-    printf("Archivo SWAP creado: %s\n", path);
-    printf("Tamaño: %d bytes\n", size);
+    log_info(logger, "Archivo SWAP creado: %s", path);
+    log_info(logger, "Tamaño del SWAP: %d bytes", size);
 }
 
 void escribir_bloque(uint32_t numero_bloque, void* buffer)
@@ -157,11 +190,11 @@ void escribir_bloque(uint32_t numero_bloque, void* buffer)
     fflush(archivo_swap);
 
     if(escritos != block_size_global){
-        printf("Error escribiendo bloque %u\n", numero_bloque);
+        log_error(logger, "Error escribiendo bloque %u", numero_bloque);
         return;
     }
 
-    printf("## Escritura del bloque: %u\n", numero_bloque);
+    log_debug(logger, "Escritura del bloque: %u", numero_bloque);
 }
 
 void leer_bloque(uint32_t numero_bloque, void* buffer)
@@ -173,9 +206,9 @@ void leer_bloque(uint32_t numero_bloque, void* buffer)
     size_t leidos = fread(buffer, 1, block_size_global, archivo_swap);
 
     if(leidos != block_size_global){
-        printf("Error leyendo bloque %u\n", numero_bloque);
+        log_error(logger, "Error leyendo bloque %u", numero_bloque);
         return;
     }
 
-    printf("## Lectura del bloque: %u\n", numero_bloque);
+    log_debug(logger, "Lectura del bloque: %u", numero_bloque);
 }
