@@ -112,7 +112,7 @@ void* escuchar_interrupciones(void* arg) {
         estado_interrupcion.pid_objetivo = msg.pid;
         pthread_mutex_unlock(&estado_interrupcion.mutex);
 
-        log_info(logger,"Interrupcion recibida para PID %u",msg.pid);
+        log_info(logger,"##Interrupcion recibida para PID %u",msg.pid);
     }
 
     return NULL;
@@ -472,6 +472,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
                 tabla,
                 cantidad_segmentos,
                 &dir_fisica) == -1) {
+                    
             return 99;
         }
 
@@ -842,6 +843,14 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         log_info(logger,"PID: %u - FETCH - PC: %u - Instruccion: %s",pid,cpu.PC,linea);
 
         t_instruccion inst = decode(linea);
+        log_info(logger,
+    "## PID: %u - Ejecutando: %s - %s %s %s",
+    pid,
+    inst.opcode,
+    inst.op1,
+    inst.op2,
+    inst.op3
+);
         t_io_tipo tipo_io = IO_TIPO_STDOUT; // default, solo se usa si resultado == 2
         uint32_t parametro_io = 0;
         uint32_t tamanio_io = 0;
@@ -1100,14 +1109,11 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         }
 
         if (resultado == 8) {
-            // INIT_PROC: el Scheduler crea el proceso hijo y encola en NEW.
-            // El proceso padre sigue ejecutando.
             cpu.PC++;
             guardar_contexto(fd_kernel_memory, pid, &cpu,
                              tabla_segmentos, cantidad_segmentos);
 
-            t_cpu_return ret = { .pid = pid,
-                                 .motivo = MOTIVO_INIT_PROC };
+            t_cpu_return ret = { .pid = pid, .motivo = MOTIVO_INIT_PROC };
             send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
 
             t_solicitud_init_proc sol;
@@ -1121,23 +1127,37 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
 
             uint32_t nuevo_pid;
             recv(fd_scheduler, &nuevo_pid, sizeof(uint32_t), MSG_WAITALL);
-            pid = nuevo_pid;
 
-            memset(&cpu, 0, sizeof(t_cpu));
-            cantidad_segmentos = 0;
-            tam_max_segmento = 0;
-            limpiar_interrupciones_pendientes();
-
-            if (pedir_contexto(fd_kernel_memory, pid, &cpu,
-                               tabla_segmentos, &cantidad_segmentos,
-                               &tam_max_segmento) == -1) {
-                retornar_al_scheduler(fd_scheduler, pid,
-                                      MOTIVO_ERROR_CONTEXTO);
-                return;
+            if (nuevo_pid == pid) {
+                // El mismo proceso sigue — solo recargar contexto
+                // (el PC ya fue incrementado antes de guardar)
+                if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                                   tabla_segmentos, &cantidad_segmentos,
+                                   &tam_max_segmento) == -1) {
+                    retornar_al_scheduler(fd_scheduler, pid,
+                                         MOTIVO_ERROR_CONTEXTO);
+                    return;
+                }
+                limpiar_interrupciones_pendientes();
+                continue;
+            } else {
+                // El Scheduler nos cambió de proceso (caso raro pero posible)
+                pid = nuevo_pid;
+                memset(&cpu, 0, sizeof(t_cpu));
+                cantidad_segmentos = 0;
+                tam_max_segmento = 0;
+                limpiar_interrupciones_pendientes();
+                if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                                   tabla_segmentos, &cantidad_segmentos,
+                                   &tam_max_segmento) == -1) {
+                    retornar_al_scheduler(fd_scheduler, pid,
+                                         MOTIVO_ERROR_CONTEXTO);
+                    return;
+                }
+                continue;
             }
-            continue;
         }
-
+        
         if (resultado == 0) {
             cpu.PC++;
         }
