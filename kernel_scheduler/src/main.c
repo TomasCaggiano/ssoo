@@ -1514,7 +1514,7 @@ if(logger == NULL){
     // ======================
     // MEMORY
     // ======================
-    fd_memory = creaConex("127.0.0.1", "4444");
+    fd_memory = creaConex(IP_MEMORY, "4444");
 
     if (fd_memory != -1) {
         handC(fd_memory, MODULO_KERNELSCHEDULER);

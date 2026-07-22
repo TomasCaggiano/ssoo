@@ -1194,7 +1194,7 @@ int obtener_memory_sticks(
         char puerto_str[16];
         sprintf(puerto_str, "%u", sticks_cpu[i].puerto);
 
-        sticks_cpu[i].fd = creaConex("127.0.0.1", puerto_str);
+        sticks_cpu[i].fd = creaConex(IP_STICKS, puerto_str);
 
         if (sticks_cpu[i].fd == -1) {
             printf("No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);
@@ -1252,7 +1252,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     }
 
     int fd_scheduler = creaConex(
-        "127.0.0.1",
+        IP_SCHEDULER,
         PUERTO_SCHEDULER
     );
 
@@ -1269,7 +1269,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     log_info(logger, "Conectado a Scheduler");
 
     int fd_kernel_memory = creaConex(
-        "127.0.0.1",
+        IP_MEMORY,
         PUERTO_KERNEL_MEMORY
     );
 
@@ -1300,7 +1300,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     // esto debe conectarse DESPUES de que el Scheduler ya este escuchando
     // ahi (igual orden de arranque que para los demas modulos).
     int fd_interrupt = creaConex(
-        "127.0.0.1",
+        IP_SCHEDULER,
         PUERTO_INTERRUPT
     );
 

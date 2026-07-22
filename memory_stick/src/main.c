@@ -209,7 +209,7 @@ pthread_mutex_init(&stick.mutex, NULL);
 
     memset(stick.memoria, 0, stick.tamanio);
 
-    int fd_kernel_memory = creaConex("127.0.0.1", PUERTO_KERNEL_MEMORY);
+    int fd_kernel_memory = creaConex(IP_MEMORY, PUERTO_KERNEL_MEMORY);
 
     if (fd_kernel_memory == -1) {
         log_error(logger, "No se pudo conectar a Kernel Memory");
