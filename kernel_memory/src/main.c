@@ -1720,8 +1720,6 @@ void *atender_cliente_memory(void *arg)
         // NUEVO
         int32_t evento = OP_CREAR_PROCESO;
         int32_t resultado = 0;
-        send(fd, &evento, sizeof(int32_t), 0);
-        send(fd, &pid, sizeof(uint32_t), 0);
         send(fd, &resultado, sizeof(int32_t), 0);
 
         printf("MEMORY: OK enviado al Scheduler\n");
@@ -1986,8 +1984,7 @@ void *atender_cliente_memory(void *arg)
             int32_t resultado = suspender_proceso_en_swap(pid);
 
             int32_t evento = OP_SUSPENDER_PROCESO;
-            send(fd, &evento, sizeof(int32_t), 0);
-            send(fd, &pid, sizeof(uint32_t), 0);
+            
             send(fd, &resultado, sizeof(int32_t), 0);
             break;
         }   
@@ -1999,8 +1996,7 @@ void *atender_cliente_memory(void *arg)
             int32_t resultado = desuspender_proceso_de_swap(pid);
 
             int32_t evento = OP_DESSUSPENDER_PROCESO;
-            send(fd, &evento, sizeof(int32_t), 0);
-            send(fd, &pid, sizeof(uint32_t), 0);
+            
             send(fd, &resultado, sizeof(int32_t), 0);
             break;
         }

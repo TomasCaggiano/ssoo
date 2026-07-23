@@ -122,6 +122,7 @@ pthread_mutex_t mutex_ready;
 pthread_mutex_t mutex_ready_suspendido;
 pthread_mutex_t mutex_block_suspendido;
 pthread_mutex_t mutex_exit;
+pthread_mutex_t mutex_fd_memory;
 
 // ==========================
 // MUTEXES DEL SISTEMA
@@ -343,6 +344,7 @@ void iniciar_mutexes() {
     pthread_mutex_init(&mutex_block_suspendido, NULL);
     pthread_mutex_init(&mutex_ready_suspendido, NULL);
     pthread_mutex_init(&mutex_exit, NULL);
+    pthread_mutex_init(&mutex_fd_memory, NULL);
 
     lista_blocked = list_create();
     pthread_mutex_init(&mutex_blocked, NULL);
@@ -436,6 +438,8 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
     memset(buffer_path, 0, sizeof(buffer_path));
     strncpy(buffer_path, path, sizeof(buffer_path) - 1);
 
+    pthread_mutex_lock(&mutex_fd_memory);
+
     send(fd_memory, &operacion, sizeof(int32_t), 0);
     send(fd_memory, &pid, sizeof(uint32_t), 0);
     send(fd_memory, buffer_path, sizeof(buffer_path), 0);
@@ -447,6 +451,8 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
     printf("VOY A HACER RECV\n");
 
     recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+
+    pthread_mutex_unlock(&mutex_fd_memory);
 
     printf("RECIBI %d\n", estado);
 
@@ -1213,25 +1219,37 @@ sol.nombre);
                 break;
             }
 
-          case MOTIVO_INIT_PROC: {
+         case MOTIVO_INIT_PROC: {
     t_solicitud_init_proc sol;
     recv(fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
 
-    // ... crear proceso hijo, encolar en NEW, etc. ...
+    log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
+             pcb->pid, sol.path, sol.prioridad);
 
-    // El proceso PADRE sigue en EXEC — actualizamos exec_actual
-    // para que el planificador corto no lo pise
-    pthread_mutex_lock(&mutex_exec);
-    exec_actual = pcb;   // sigue siendo el mismo proceso
-    pthread_mutex_unlock(&mutex_exec);
+      static uint32_t proximo_pid_global = 100;
+        uint32_t nuevo_pid = proximo_pid_global++;
 
-    int32_t ok = 0;
-    send(fd_cpu, &ok, sizeof(int32_t), 0);
-    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+       t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
+      hijo->prioridad = sol.prioridad;
 
-    // NO liberar sem_cpu_libre: la CPU sigue ocupada con este proceso
-    break;
-}
+      pthread_mutex_lock(&mutex_new);
+      queue_push(cola_new, hijo);      // ← primero encolar
+      pthread_mutex_unlock(&mutex_new);
+
+      sem_post(&sem_new);              // ← después despertar al largo plazo
+
+      // El proceso padre sigue en EXEC
+      pthread_mutex_lock(&mutex_exec);
+      exec_actual = pcb;
+      pthread_mutex_unlock(&mutex_exec);
+
+      int32_t ok = 0;
+      send(fd_cpu, &ok, sizeof(int32_t), 0);
+      send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+
+     // NO liberar sem_cpu_libre
+      break;
+    }
 
             default:
                 printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);

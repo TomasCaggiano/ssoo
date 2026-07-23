@@ -884,8 +884,10 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         }
 
         if (resultado == 2) {
+             cpu.PC++;
             log_info(logger,"PID %u ejecuta %s y pasa a BLOCK",pid,inst.opcode);
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+           
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
 
             // El motivo BLOCK_IO va acompanado de un t_solicitud_io con
@@ -1194,7 +1196,7 @@ int obtener_memory_sticks(
         char puerto_str[16];
         sprintf(puerto_str, "%u", sticks_cpu[i].puerto);
 
-        sticks_cpu[i].fd = creaConex(IP_STICKS, puerto_str);
+        sticks_cpu[i].fd = creaConex(IP_STICK, puerto_str);
 
         if (sticks_cpu[i].fd == -1) {
             printf("No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);

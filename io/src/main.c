@@ -53,7 +53,7 @@ int main(int argc, char* argv[]) {
 
     tipo_io tipo = obtener_tipo(argv[2]);
 
-    int fd_conexion = creaConex(IP_SCHEDULER "4445");
+    int fd_conexion = creaConex(IP_SCHEDULER, "4445");
 
     handC(fd_conexion, MODULO_IO);
 
