@@ -776,6 +776,7 @@ void enviar_contexto(int fd, t_contexto *ctx)
 }
 
     send(fd, &tam_max_segmento, sizeof(uint32_t), 0);
+    send(fd, &instruction_delay, sizeof(uint32_t), 0);
 }
 
 void recibir_contexto(int fd, t_contexto *ctx)

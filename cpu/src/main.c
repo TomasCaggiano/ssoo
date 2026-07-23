@@ -55,6 +55,8 @@ typedef struct {
     uint32_t puerto;
 } t_stick_cpu;
 
+uint32_t instruction_delay_us = 0;
+
 t_stick_cpu sticks_cpu[MAX_MEMORY_STICKS];
 uint32_t cantidad_sticks_cpu = 0;
 // ===================== Estado global de interrupcion =====================
@@ -736,6 +738,8 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
         recv(fd_kernel_memory, &tabla[i].limite, sizeof(uint32_t), MSG_WAITALL);
     }
     recv(fd_kernel_memory, tam_max_segmento, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd_kernel_memory, &instruction_delay_us, sizeof(uint32_t), MSG_WAITALL);
+
     return 0;
 }
 
@@ -861,7 +865,17 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
 
         if (resultado == -1) {
             log_info(logger,"PID %u finalizado normalmente",pid);
-    
+            
+                log_info(logger,"## PID: %u - Registros finales: "
+        "AX=%u BX=%u CX=%u DX=%u "
+        "EAX=%u EBX=%u ECX=%u EDX=%u "
+        "SI=%u DI=%u PC=%u",
+        pid,
+        cpu.AX, cpu.BX, cpu.CX, cpu.DX,
+        cpu.EAX, cpu.EBX, cpu.ECX, cpu.EDX,
+        cpu.SI, cpu.DI, cpu.PC
+    );
+
             // Mandar OP_FINALIZAR_PROCESO al Kernel Memory
             int32_t op = OP_FINALIZAR_PROCESO;
             send(fd_kernel_memory, &op, sizeof(int32_t), 0);
@@ -1165,7 +1179,8 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         }
         // resultado == 1 (salto): PC ya fue seteado por la instruccion JNZ.
 
-        usleep(500000);
+        if (instruction_delay_us > 0)
+            usleep(instruction_delay_us);
     }
 }
 
