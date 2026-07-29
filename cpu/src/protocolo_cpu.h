@@ -82,6 +82,7 @@ typedef struct {
     uint32_t tipo;               // t_io_tipo
     uint32_t parametro_numerico; // cantidad (STDIN) o milisegundos (SLEEP)
     uint32_t tamanio_datos;      // bytes del buffer que sigue (solo STDOUT)
+    uint32_t direccion_fisica;    
 } t_solicitud_io;
 
 // ===================== Canal de interrupcion (puerto nuevo) =====================

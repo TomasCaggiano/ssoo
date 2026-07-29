@@ -1756,18 +1756,12 @@ void *atender_cliente_memory(void *arg)
                 break;
             }
 
-            pthread_mutex_lock(&mutex_huecos);
+             pthread_mutex_lock(&mutex_huecos);
             bool hay_espacio = hay_espacio_contiguo(tamanio);
             pthread_mutex_unlock(&mutex_huecos);
 
             if (!hay_espacio)
             {
-                int32_t aviso = 1;
-                send(fd, &aviso, sizeof(int32_t), 0);
-
-                int32_t ok;
-                recv(fd, &ok, sizeof(int32_t), MSG_WAITALL);
-
                 compactar_memoria();
             }
 

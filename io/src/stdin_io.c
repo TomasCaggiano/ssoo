@@ -17,7 +17,9 @@ void atender_stdin(int socket_kernel, t_log* logger) {
     char* buffer = malloc(cantidad);
     char entrada[1024];
 
-    fgets(entrada, sizeof(entrada), stdin);
+    if (fgets(entrada, sizeof(entrada), stdin) == NULL) {
+        entrada[0] = '\0';   // evita leer memoria sin inicializar si stdin no tiene datos
+    }
     entrada[strcspn(entrada, "\n")] = '\0';
 
     int longitud = strlen(entrada);
@@ -32,6 +34,6 @@ void atender_stdin(int socket_kernel, t_log* logger) {
     int ok = 1;
     send(socket_kernel, &pid, sizeof(int), 0);
     send(socket_kernel, &ok,  sizeof(int), 0);
-
+    send(socket_kernel, buffer, cantidad, 0);
     free(buffer);
 }

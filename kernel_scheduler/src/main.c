@@ -94,6 +94,8 @@ typedef struct {
     int prioridad_heredada;  // -1 si no heredó; >= 0 si heredó de otro proceso
     char path[256];
     int cpu_asignada;  // id de la CPU que lo esta ejecutando (valido solo en EXEC)
+        uint32_t stdin_direccion_fisica;  
+    uint32_t stdin_cantidad;          
 } t_pcb;
 
 t_pcb* buscar_en_block(uint32_t pid);
@@ -589,13 +591,13 @@ void pasar_a_block_suspendido(t_pcb* pcb)
 int avisar_finalizacion_proceso(uint32_t pid)
 {
     int32_t op = OP_FINALIZAR_PROCESO;
-
+    pthread_mutex_lock(&mutex_fd_memory);
     send(fd_memory, &op, sizeof(int32_t), 0);
     send(fd_memory, &pid, sizeof(uint32_t), 0);
 
     int32_t estado;
     recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
-
+    pthread_mutex_unlock(&mutex_fd_memory);
     printf("Scheduler: proceso %u finalizado en Memory\n", pid);
 
     return estado;
@@ -720,23 +722,25 @@ t_pcb* buscar_en_block_suspendido(uint32_t pid)
 void suspender_en_memory(uint32_t pid)
 {
     int32_t op = OP_SUSPENDER_PROCESO;
-
+    pthread_mutex_lock(&mutex_fd_memory);
     send(fd_memory, &op,sizeof(int32_t), 0);
     send(fd_memory, &pid,sizeof(uint32_t), 0);
 
     int32_t ok;
     recv(fd_memory, &ok, sizeof(int32_t), MSG_WAITALL);
+    pthread_mutex_unlock(&mutex_fd_memory);
 }
 
 void dessuspender_en_memory(uint32_t pid)
 {
     int32_t op = OP_DESSUSPENDER_PROCESO;
-
+    pthread_mutex_lock(&mutex_fd_memory);
     send(fd_memory,&op,sizeof(int32_t),0);
     send(fd_memory,&pid,sizeof(uint32_t),0);
 
     int32_t ok;
     recv(fd_memory,&ok,sizeof(int32_t),MSG_WAITALL);
+    pthread_mutex_unlock(&mutex_fd_memory);
 }
 
 typedef struct{
@@ -759,13 +763,13 @@ void* vigilar_suspension(void* arg)
 
     list_remove_element(lista_blocked, a->pcb);
 
-    pthread_mutex_unlock(&mutex_blocked);
-
     printf("[SUSPENSION] Suspendiendo PID %u\n", a->pcb->pid);
 
     suspender_en_memory(a->pcb->pid);
 
-    pasar_a_block_suspendido(a->pcb);
+    pasar_a_block_suspendido(a->pcb);   // encola en cola_block_suspendido
+
+    pthread_mutex_unlock(&mutex_blocked);   // recién ahora liberamos mutex_blocked
 
     free(a);
 
@@ -915,6 +919,28 @@ void restaurar_prioridad(t_pcb* pcb) {
     }
 }
 
+void escribir_stdin_en_memoria(uint32_t pid, uint32_t direccion, uint32_t tamanio, void* buffer)
+{
+    int32_t op = OP_ESCRIBIR_MEMORIA;
+
+    pthread_mutex_lock(&mutex_fd_memory);
+
+    send(fd_memory, &op, sizeof(int32_t), 0);
+    send(fd_memory, &pid, sizeof(uint32_t), 0);
+    send(fd_memory, &direccion, sizeof(uint32_t), 0);
+    send(fd_memory, &tamanio, sizeof(uint32_t), 0);
+    send(fd_memory, buffer, tamanio, 0);
+
+    int32_t estado;
+    recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+
+    pthread_mutex_unlock(&mutex_fd_memory);
+
+    if (estado != 0) {
+        printf("## Error escribiendo STDIN de PID %u en memoria\n", pid);
+    }
+}
+
 
 // ==========================
 // ESCUCHAR CPU (protocolo unificado t_cpu_return)
@@ -994,7 +1020,8 @@ pthread_mutex_unlock(&mutex_exec);
                     case IO_TIPO_STDIN: {
                         op_code codigo = IO_STDIN_OP;
                         int cantidad_wire = (int) solicitud.parametro_numerico;
-
+                        pcb->stdin_direccion_fisica = solicitud.direccion_fisica;
+                        pcb->stdin_cantidad = solicitud.parametro_numerico;
                         send(fd_io_stdin, &codigo, sizeof(op_code), 0);
                         send(fd_io_stdin, &pid_wire, sizeof(int), 0);
                         send(fd_io_stdin, &cantidad_wire, sizeof(int), 0);
@@ -1273,11 +1300,11 @@ typedef struct {
     int fd;
     const char* nombre;
 } t_arg_escuchar_io;
-
 void* escuchar_io_individual(void* arg) {
     t_arg_escuchar_io* a = (t_arg_escuchar_io*) arg;
     int fd = a->fd;
     const char* nombre = a->nombre;
+    int es_stdin = (strcmp(nombre, "STDIN") == 0);
 
     while (1) {
 
@@ -1293,23 +1320,32 @@ void* escuchar_io_individual(void* arg) {
             printf("Modulo IO (%s) desconectado a mitad de mensaje\n", nombre);
             break;
         }
-log_info(logger,
-"## (%d) finalizó IO y pasa a READY",
-pid);
-        
+
+        log_info(logger, "## (%d) finalizó IO y pasa a READY", pid);
 
         t_pcb* pcb = buscar_en_block((uint32_t) pid);
+        int estaba_suspendido = 0;
 
-        if(pcb != NULL)
-        {
-            pasar_a_ready(pcb);
-        }else{
+        if (pcb == NULL) {
             pcb = buscar_en_block_suspendido(pid);
-
-            if(pcb != NULL){
-            pasar_a_ready_suspendido(pcb);
-            }
+            estaba_suspendido = 1;
         }
+
+        if (pcb == NULL) {
+            continue; // no debería pasar; nada que hacer si no lo encontramos
+        }
+
+        if (es_stdin) {
+            char* buffer = malloc(pcb->stdin_cantidad);
+            recv(fd, buffer, pcb->stdin_cantidad, MSG_WAITALL);
+            escribir_stdin_en_memoria(pid, pcb->stdin_direccion_fisica, pcb->stdin_cantidad, buffer);
+            free(buffer);
+        }
+
+        if (estaba_suspendido)
+            pasar_a_ready_suspendido(pcb);
+        else
+            pasar_a_ready(pcb);
     }
 
     free(arg);

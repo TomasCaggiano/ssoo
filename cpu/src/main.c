@@ -376,7 +376,8 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
     int fd_memory_stick, t_segmento* tabla,
     uint32_t cantidad_segmentos, uint32_t tam_max_segmento,
     t_io_tipo* tipo_io_out, uint32_t* parametro_io_out,
-    uint32_t* tamanio_io_out, char* buffer_io_out) {
+    uint32_t* tamanio_io_out, char* buffer_io_out,
+    uint32_t* direccion_fisica_out) {
 
     if (strcmp(inst.opcode, "NOOP") == 0) {
         return 0;
@@ -514,39 +515,52 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
     }
 
     if (strcmp(inst.opcode, "STDOUT") == 0) {
-        // Convencion: STDOUT <direccion_logica> <tamanio>
-        // Se traduce y se lee de memoria ACA (no en el modulo IO), porque
-        // el modulo IO no tiene acceso a Memory Stick ni a la tabla de
-        // segmentos de este proceso.
-        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDOUT;
+    if (tipo_io_out) *tipo_io_out = IO_TIPO_STDOUT;
 
-        uint32_t direccion_logica = atoi(inst.op1);
-        uint32_t tamanio = atoi(inst.op2);
-        uint32_t dir_fisica;
+    size_t s_dir, s_tam;
+    void* reg_dir = get_registro(cpu, inst.op1, &s_dir);
+    void* reg_tam = get_registro(cpu, inst.op2, &s_tam);
+    if (reg_dir == NULL || reg_tam == NULL) return 0;
 
-        if (traducir_direccion(direccion_logica, tamanio, tam_max_segmento,
-                tabla, cantidad_segmentos, &dir_fisica) == -1) {
-            return 99;
-        }
+    uint32_t direccion_logica = (s_dir == 1) ? *(uint8_t*)reg_dir : *(uint32_t*)reg_dir;
+    uint32_t tamanio          = (s_tam == 1) ? *(uint8_t*)reg_tam : *(uint32_t*)reg_tam;
 
-        if (buffer_io_out && tamanio <= TAM_MAX_BUFFER_IO) {
-            if (leer_memoria_cpu(dir_fisica, buffer_io_out, tamanio) != 0) {
-                return 99;
-            }
-        }
-
-        if (parametro_io_out) *parametro_io_out = tamanio;
-        if (tamanio_io_out) *tamanio_io_out = tamanio;
-
-        return 2;
+    uint32_t dir_fisica;
+    if (traducir_direccion(direccion_logica, tamanio, tam_max_segmento,
+            tabla, cantidad_segmentos, &dir_fisica) == -1) {
+        return 99;
     }
+
+    if (buffer_io_out && tamanio <= TAM_MAX_BUFFER_IO) {
+        if (leer_memoria_cpu(dir_fisica, buffer_io_out, tamanio) != 0) return 99;
+    }
+
+    if (parametro_io_out) *parametro_io_out = tamanio;
+    if (tamanio_io_out) *tamanio_io_out = tamanio;
+    return 2;
+}
 
     if (strcmp(inst.opcode, "STDIN") == 0) {
-        // Convencion: STDIN <cantidad>
-        if (tipo_io_out) *tipo_io_out = IO_TIPO_STDIN;
-        if (parametro_io_out) *parametro_io_out = (uint32_t) atoi(inst.op1);
-        return 2;
+    if (tipo_io_out) *tipo_io_out = IO_TIPO_STDIN;
+
+    size_t s_dir, s_cant;
+    void* reg_dir = get_registro(cpu, inst.op1, &s_dir);
+    void* reg_cant = get_registro(cpu, inst.op2, &s_cant);
+    if (reg_dir == NULL || reg_cant == NULL) return 0;
+
+    uint32_t direccion_logica = (s_dir == 1) ? *(uint8_t*)reg_dir : *(uint32_t*)reg_dir;
+    uint32_t cantidad = (s_cant == 1) ? *(uint8_t*)reg_cant : *(uint32_t*)reg_cant;
+
+    uint32_t dir_fisica;
+    if (traducir_direccion(direccion_logica, cantidad, tam_max_segmento,
+            tabla, cantidad_segmentos, &dir_fisica) == -1) {
+        return 99;
     }
+
+    if (parametro_io_out) *parametro_io_out = cantidad;
+    if (direccion_fisica_out) *direccion_fisica_out = dir_fisica;
+    return 2;
+}
 
     if (strcmp(inst.opcode, "SLEEP") == 0) {
         // Convencion: SLEEP <milisegundos>
@@ -859,9 +873,9 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         uint32_t parametro_io = 0;
         uint32_t tamanio_io = 0;
         char buffer_io[TAM_MAX_BUFFER_IO];
-
+        uint32_t direccion_fisica_stdin = 0;
         int resultado = ejecutar(&cpu, inst, fd_memory_stick, tabla_segmentos, cantidad_segmentos,tam_max_segmento,
-            &tipo_io, &parametro_io, &tamanio_io, buffer_io);
+            &tipo_io, &parametro_io, &tamanio_io, buffer_io, &direccion_fisica_stdin);
 
         if (resultado == -1) {
             log_info(logger,"PID %u finalizado normalmente",pid);
@@ -913,13 +927,12 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             ret.pid = pid;
             ret.motivo = (uint32_t) MOTIVO_BLOCK_IO;
             send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
-
-            t_solicitud_io solicitud;
-            solicitud.tipo = (uint32_t) tipo_io;
-            solicitud.parametro_numerico = parametro_io;
-            solicitud.tamanio_datos = (tipo_io == IO_TIPO_STDOUT) ? tamanio_io : 0;
-            send(fd_scheduler, &solicitud, sizeof(t_solicitud_io), 0);
-
+        t_solicitud_io solicitud;
+        solicitud.tipo = (uint32_t) tipo_io;
+        solicitud.parametro_numerico = parametro_io;
+        solicitud.tamanio_datos = (tipo_io == IO_TIPO_STDOUT) ? tamanio_io : 0;
+        solicitud.direccion_fisica = (tipo_io == IO_TIPO_STDIN) ? direccion_fisica_stdin : 0;
+        send(fd_scheduler, &solicitud, sizeof(t_solicitud_io), 0);
             if (tipo_io == IO_TIPO_STDOUT && tamanio_io > 0) {
                 send(fd_scheduler, buffer_io, tamanio_io, 0);
             }
