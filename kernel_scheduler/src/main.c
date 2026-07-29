@@ -1277,6 +1277,32 @@ sol.nombre);
      // NO liberar sem_cpu_libre
       break;
     }
+    case MOTIVO_COMPACTACION: {
+                log_info(logger, "## Inicio de compactación");
+
+                // Interrumpir cualquier otra CPU activa
+                // (con una sola CPU, exec_actual es null porque ya retornó)
+                // Con múltiples CPUs, habría que interrumpirlas todas aquí.
+
+                // Confirmar a la CPU que solicitó la compactación
+                // que puede proceder (todas las CPUs desalojadas)
+                int32_t ok = 0;
+                send(fd_cpu, &ok, sizeof(int32_t), 0);
+
+                // Esperar que la CPU avise que Memory terminó de compactar
+                // (no hay recv acá: la CPU vuelve a mandar un nuevo retorno
+                // cuando reintente el MEM_ALLOC después de la compactación)
+
+                // La CPU sigue ejecutando el mismo proceso (reintenta el alloc)
+                pthread_mutex_lock(&mutex_exec);
+                exec_actual = pcb;
+                pthread_mutex_unlock(&mutex_exec);
+
+                log_info(logger, "## Fin de compactación");
+
+                // No liberar sem_cpu_libre: la CPU sigue con este proceso
+                break;
+            }
 
             default:
                 printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
@@ -1514,24 +1540,49 @@ void* planificador_mediano(void* arg)
 }
 
 void* escuchar_memory(void* arg) {
-
     int32_t evento;
 
     while (1) {
-
         if (recv(fd_memory, &evento, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            printf("Kernel Memory desconectado\n");
             break;
         }
 
-        if (evento == 1) {
-            printf("## BSOD detectado en MEMORY\n");
-            destruir_sistema();
+        if (evento == OP_INICIO_COMPACTACION) {
+            log_info(logger, "## Inicio de compactación");
+
+            // Desalojar todas las CPUs enviando interrupción
+            pthread_mutex_lock(&mutex_exec);
+            if (exec_actual != NULL) {
+                enviar_interrupcion(exec_actual->pid);
+            }
+            pthread_mutex_unlock(&mutex_exec);
+
+            // Esperar a que la CPU confirme el desalojo
+            // (escuchar_cpu lo maneja con MOTIVO_INTERRUPTED)
+            // Usamos un semáforo para saber cuándo está libre
+            sem_wait(&sem_cpu_libre);
+
+            // Confirmar a Memory que puede compactar
+            int32_t ok = 0;
+            send(fd_memory, &ok, sizeof(int32_t), 0);
+
+            // Esperar que Memory avise que terminó
+            int32_t fin;
+            recv(fd_memory, &fin, sizeof(int32_t), MSG_WAITALL);
+
+            if (fin == OP_FIN_COMPACTACION) {
+                log_info(logger, "## Fin de compactación");
+            }
+
+            // Devolver el token de CPU libre para que el planificador
+            // corto pueda reanudar la ejecución
+            sem_post(&sem_cpu_libre);
         }
     }
 
     return NULL;
 }
-
 // ==========================
 // MAIN
 // ==========================
@@ -1561,9 +1612,9 @@ if(logger == NULL){
 
     fd_interrupt_cpu = -1;
 
-    // pthread_t hilo_memory;
-    // pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
-    // pthread_detach(hilo_memory);
+    //pthread_t hilo_memory;
+    //pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
+    //pthread_detach(hilo_memory);
 
     // ======================
     // MEMORY

@@ -114,7 +114,7 @@ char scripts_basepath[512] = "/home/utnso/plug-n-pray-pruebas";
 int memory_stick_conectado(void);
 void escribir_en_swap(uint32_t bloque, void* buffer);
 void leer_de_swap(uint32_t bloque, void* buffer);
-
+int fd_kernel_scheduler = -1;  // se asigna cuando el Scheduler se conecta
 /*
 Dado el PID de un proceso y un numero de linea (PC),
 busca el programa correspondiente y devuelve una COPIA (strdup)
@@ -149,7 +149,7 @@ void leer_config(const char *path_config)
 
         if (sscanf(linea, "%255[^=]=%255s", clave, valor) != 2) continue;
 
-        if (strcmp(clave, "TAM_MAX_SEGMENTO") == 0) {
+        if (strcmp(clave, "SEGMENT_MAX_SIZE") == 0) {
             tam_max_segmento = atoi(valor);
    } else if (strcmp(clave, "ALLOCATION_STRATEGY") == 0) {
             strncpy(algoritmo_asignacion, valor, sizeof(algoritmo_asignacion) - 1);
@@ -509,7 +509,9 @@ void compactar_memoria()
     pthread_mutex_unlock(&mutex_huecos);
     pthread_mutex_unlock(&mutex_contextos);
 
-    printf("## Compactacion realizada\n");
+   log_info(logger, "## Inicio de compactación");
+    usleep(compaction_delay * 1000);   // esperar el delay configurado
+    log_info(logger, "## Fin de compactación");
 }
 
 bool menor_segmento(void *a, void *b)
@@ -1576,8 +1578,9 @@ void *atender_cliente_memory(void *arg)
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
-    else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
+   else if (tipo_modulo == MODULO_KERNELSCHEDULER) {
         log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", fd);
+        fd_kernel_scheduler = fd;   // ← guardar el fd
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
     }
@@ -1760,11 +1763,28 @@ void *atender_cliente_memory(void *arg)
             bool hay_espacio = hay_espacio_contiguo(tamanio);
             pthread_mutex_unlock(&mutex_huecos);
 
-            if (!hay_espacio)
+           if (!hay_espacio)
             {
-                compactar_memoria();
-            }
+                // Avisar a la CPU que se necesita compactar
+                // La CPU lo llevará al Scheduler para coordinar el desalojo
+                int32_t aviso = OP_INICIO_COMPACTACION;
+                send(fd, &aviso, sizeof(int32_t), 0);
 
+                // Esperar confirmación del Scheduler (via CPU) de que todas
+                // las CPUs fueron desalojadas
+                int32_t confirmacion;
+                recv(fd, &confirmacion, sizeof(int32_t), MSG_WAITALL);
+
+                // Compactar con el delay configurado
+                log_info(logger, "## Inicio de compactación");
+                usleep((uint64_t)compaction_delay * 1000);
+                log_info(logger, "## Fin de compactación");
+
+                // Avisar a la CPU que terminó la compactación
+                int32_t fin = OP_FIN_COMPACTACION;
+                send(fd, &fin, sizeof(int32_t), 0);
+            }
+            
             pthread_mutex_lock(&mutex_huecos);
 
             t_hueco *hueco = seleccionar_hueco(tamanio);

@@ -945,18 +945,46 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             // MEM_ALLOC: se tramita contra Kernel Memory ANTES de avisarle
             // al Scheduler (igual que en el original), y luego se devuelve
             // el proceso para que vuelva a READY (no se bloquea).
-            int32_t op = OP_CREAR_SEGMENTO;
-
-            uint32_t id_segmento = atoi(inst.op1);
-            uint32_t tamanio = atoi(inst.op2);
-
-            send(fd_kernel_memory, &op, sizeof(int32_t), 0);
-            send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
-            send(fd_kernel_memory, &id_segmento, sizeof(uint32_t), 0);
-            send(fd_kernel_memory, &tamanio, sizeof(uint32_t), 0);
-
-            int32_t estado;
+           int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+
+            // Si Memory no tiene hueco, pide compactación
+            if (estado == OP_INICIO_COMPACTACION) {
+                log_info(logger, "PID %u: Memory solicita compactación", pid);
+
+                // Guardar contexto y avisar al Scheduler
+                guardar_contexto(fd_kernel_memory, pid, &cpu,
+                                 tabla_segmentos, cantidad_segmentos);
+
+                t_cpu_return ret = { .pid = pid,
+                                     .motivo = MOTIVO_COMPACTACION };
+                send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+
+                // Esperar que el Scheduler confirme el desalojo de todas las CPUs
+                int32_t ok_scheduler;
+                recv(fd_scheduler, &ok_scheduler, sizeof(int32_t), MSG_WAITALL);
+
+                // Confirmar a Memory que puede compactar
+                int32_t ok_memory = 0;
+                send(fd_kernel_memory, &ok_memory, sizeof(int32_t), 0);
+
+                // Esperar que Memory avise que terminó
+                int32_t fin;
+                recv(fd_kernel_memory, &fin, sizeof(int32_t), MSG_WAITALL);
+
+                // Memory terminó → reintentar el alloc desde el principio
+                // No incrementamos PC porque el MEM_ALLOC no se completó aún
+                cpu.PC--;   // revertir el PC++ que se hizo antes
+                if (pedir_contexto(fd_kernel_memory, pid, &cpu,
+                                   tabla_segmentos, &cantidad_segmentos,
+                                   &tam_max_segmento) == -1) {
+                    retornar_al_scheduler(fd_scheduler, pid,
+                                         MOTIVO_ERROR_CONTEXTO);
+                    return;
+                }
+                limpiar_interrupciones_pendientes();
+                continue;   // reintentar el ciclo desde el fetch
+            }
 
             log_info(logger,"MEM_ALLOC estado=%d",estado);
 

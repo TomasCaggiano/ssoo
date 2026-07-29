@@ -33,7 +33,8 @@ typedef enum {
     MOTIVO_MUTEX_CREATE,   // ← nuevo
     MOTIVO_MUTEX_LOCK,     // ← nuevo
     MOTIVO_MUTEX_UNLOCK,   // ← nuevo
-    MOTIVO_INIT_PROC       // ← nuevo
+    MOTIVO_INIT_PROC,      // ← nuevo
+    MOTIVO_COMPACTACION    
 } t_motivo_retorno;
 
 // Paquete extra que la CPU manda después de MOTIVO_MUTEX_*
