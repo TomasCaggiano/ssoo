@@ -607,10 +607,10 @@ int avisar_finalizacion_proceso(uint32_t pid)
 // ==========================
 // EXIT
 // ==========================
-void pasar_a_exit(t_pcb* pcb) {
+void pasar_a_exit(t_pcb* pcb, const char* motivo) {
     log_info(logger,
-"## (%u) finalizó su ejecución ",
-pcb->pid);
+"## (%u) finalizó su ejecución con motivo de %s",
+pcb->pid, motivo);
     avisar_finalizacion_proceso(pcb->pid);
 
     t_estado anterior = pcb->estado;
@@ -980,9 +980,22 @@ void* escuchar_cpu(void* arg) {
         switch ((t_motivo_retorno) ret.motivo) {
 
             case MOTIVO_EXIT:
+                pasar_a_exit(pcb, "EXIT");
+                sem_post(&sem_cpu_libre);
+                break;
+
+            case MOTIVO_SEG_FAULT:
+                pasar_a_exit(pcb, "SEGMENTATION_FAULT");
+                sem_post(&sem_cpu_libre);
+                break;
+
             case MOTIVO_ERROR_CONTEXTO:
+                pasar_a_exit(pcb, "ERROR_CONTEXTO");
+                sem_post(&sem_cpu_libre);
+                break;
+
             case MOTIVO_ERROR_FETCH:
-                pasar_a_exit(pcb);
+                pasar_a_exit(pcb, "ERROR_FETCH");
                 sem_post(&sem_cpu_libre);
                 break;
 
@@ -1281,7 +1294,7 @@ sol.nombre);
 
             default:
                 printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
-                pasar_a_exit(pcb);
+                pasar_a_exit(pcb, "DESCONOCIDO");
                 sem_post(&sem_cpu_libre);
                 break;
         }

@@ -918,7 +918,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
+            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_SEG_FAULT);
             return;
         }
 
@@ -1258,12 +1258,15 @@ int obtener_memory_sticks(
 
 int main(int argc, char* argv[]) {
     saludar("cpu");
-
-    t_config *config = config_create("src/cpu.config");
+    if (argc < 3) {
+        printf("Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    t_config *config = config_create(argv[1]);
     if (config == NULL) {
-    printf("No pude abrir cpu.config\n");
-    return EXIT_FAILURE;
-}
+        printf("No pude abrir %s\n", argv[1]);
+        return EXIT_FAILURE;
+    }
 
 char *log_level = config_get_string_value(config, "LOG_LEVEL");
 logger = log_create(
@@ -1287,7 +1290,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     uint32_t id_cpu = 1;
 
     if (argc >= 2) {
-        id_cpu = atoi(argv[1]);
+        uint32_t id_cpu = atoi(argv[2]);
     }
 
     int fd_scheduler = creaConex(
