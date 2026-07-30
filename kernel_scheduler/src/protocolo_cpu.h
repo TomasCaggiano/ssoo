@@ -100,7 +100,7 @@ typedef struct {
 // cliente (se conecta una vez al arrancar, igual que hace con Scheduler,
 // Kernel Memory y Memory Stick).
 #define PUERTO_INTERRUPT "4448"
-
+#define PUERTO_COMPACTACION "4449"
 // Mensaje que manda el Scheduler por este socket: el pid a desalojar.
 // La CPU lo compara contra el pid que esta ejecutando actualmente; si
 // coincide, corta el ciclo de instrucciones en la proxima oportunidad

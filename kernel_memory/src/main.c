@@ -11,6 +11,7 @@
 #include <commons/collections/list.h>
 #include <commons/log.h>
 #include <errno.h>
+#include "protocolo_cpu.h"
 #define MAX_LINE 128
 typedef struct
 {
@@ -115,6 +116,8 @@ int memory_stick_conectado(void);
 void escribir_en_swap(uint32_t bloque, void* buffer);
 void leer_de_swap(uint32_t bloque, void* buffer);
 int fd_kernel_scheduler = -1;  // se asigna cuando el Scheduler se conecta
+int fd_scheduler_compactacion = -1;
+pthread_mutex_t mutex_scheduler_compactacion = PTHREAD_MUTEX_INITIALIZER;
 /*
 Dado el PID de un proceso y un numero de linea (PC),
 busca el programa correspondiente y devuelve una COPIA (strdup)
@@ -340,6 +343,7 @@ t_hueco *worst_fit(uint32_t tamanio)
 
 bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, uint32_t tamanio)
 {
+    printf("COMPACTACION: moviendo segmento base_vieja=%u base_nueva=%u tam=%u\n", base_vieja, base_nueva, tamanio);
     if (tamanio == 0) return true;
     if (base_vieja == base_nueva) return true;
     if (!memory_stick_conectado()) return false;
@@ -381,11 +385,13 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
     // Leer de origen
     uint32_t dir_local_origen = base_vieja - stick_origen->base;
     operacion = OP_LEER_MEMORIA;
+    printf("COMPACTACION: enviando OP_LEER_MEMORIA al stick origen\n");
     send(stick_origen->fd, &operacion, sizeof(int32_t), 0);
     send(stick_origen->fd, &dir_local_origen, sizeof(uint32_t), 0);
     send(stick_origen->fd, &tamanio, sizeof(uint32_t), 0);
+    printf("COMPACTACION: esperando respuesta del stick...\n");
     recv(stick_origen->fd, &estado, sizeof(int32_t), MSG_WAITALL);
-
+    printf("COMPACTACION: recibi estado=%d\n", estado);
     if (estado != 0) {
         pthread_mutex_unlock(&mutex_memory_sticks);
         free(buffer);
@@ -509,9 +515,9 @@ void compactar_memoria()
     pthread_mutex_unlock(&mutex_huecos);
     pthread_mutex_unlock(&mutex_contextos);
 
-   log_info(logger, "## Inicio de compactación");
+   
     usleep(compaction_delay * 1000);   // esperar el delay configurado
-    log_info(logger, "## Fin de compactación");
+    
 }
 
 bool menor_segmento(void *a, void *b)
@@ -747,7 +753,7 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
 }
 
 void enviar_contexto(int fd, t_contexto *ctx)
-{
+{   
     send(fd, &ctx->PC, sizeof(uint32_t), 0);
     send(fd, &ctx->AX, sizeof(uint8_t), 0);
     send(fd, &ctx->BX, sizeof(uint8_t), 0);
@@ -759,7 +765,8 @@ void enviar_contexto(int fd, t_contexto *ctx)
     send(fd, &ctx->EDX, sizeof(uint32_t), 0);
     send(fd, &ctx->SI, sizeof(uint32_t), 0);
     send(fd, &ctx->DI, sizeof(uint32_t), 0);
-
+    printf("MEMORY: envia -> PID=%u AX=%u PC=%u\n",
+       ctx->pid, ctx->AX, ctx->PC);
     uint32_t cantidad = list_size(ctx->segmentos);
     send(fd, &cantidad, sizeof(uint32_t), 0);
 
@@ -782,7 +789,7 @@ void enviar_contexto(int fd, t_contexto *ctx)
 }
 
 void recibir_contexto(int fd, t_contexto *ctx)
-{
+{   
     recv(fd, &ctx->PC, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->AX, sizeof(uint8_t), MSG_WAITALL);
     recv(fd, &ctx->BX, sizeof(uint8_t), MSG_WAITALL);
@@ -794,7 +801,8 @@ void recibir_contexto(int fd, t_contexto *ctx)
     recv(fd, &ctx->EDX, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->SI, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->DI, sizeof(uint32_t), MSG_WAITALL);
-
+    printf("MEMORY: recibe -> PID=%u AX=%u PC=%u\n",
+       ctx->pid, ctx->AX, ctx->PC);
     uint32_t cantidad;
     recv(fd, &cantidad, sizeof(uint32_t), MSG_WAITALL);
 
@@ -1563,7 +1571,18 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
     return 0;
 }
+void solicitar_desalojo_para_compactar(void)
+{
+    pthread_mutex_lock(&mutex_scheduler_compactacion);
 
+    int32_t aviso = OP_INICIO_COMPACTACION;
+    send(fd_scheduler_compactacion, &aviso, sizeof(int32_t), 0);
+
+    int32_t confirmacion;
+    recv(fd_scheduler_compactacion, &confirmacion, sizeof(int32_t), MSG_WAITALL);
+
+    pthread_mutex_unlock(&mutex_scheduler_compactacion);
+}
 
 void *atender_cliente_memory(void *arg)
 {
@@ -1583,6 +1602,13 @@ void *atender_cliente_memory(void *arg)
         fd_kernel_scheduler = fd;   // ← guardar el fd
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
+        // canal dedicado para pedirle al Scheduler que desaloje
+        // las CPUs antes de compactar. El Scheduler ya debe estar
+        // escuchando en PUERTO_COMPACTACION en este punto.
+        fd_scheduler_compactacion = creaConex(IP_SCHEDULER, PUERTO_COMPACTACION);
+        if (fd_scheduler_compactacion == -1) {
+        log_error(logger, "No se pudo conectar al canal de compactación del Scheduler");
+    }
     }
     else if (tipo_modulo == MODULO_MEMORIASTICK) {
         int32_t ok = 0;
@@ -1765,24 +1791,8 @@ void *atender_cliente_memory(void *arg)
 
            if (!hay_espacio)
             {
-                // Avisar a la CPU que se necesita compactar
-                // La CPU lo llevará al Scheduler para coordinar el desalojo
-                int32_t aviso = OP_INICIO_COMPACTACION;
-                send(fd, &aviso, sizeof(int32_t), 0);
-
-                // Esperar confirmación del Scheduler (via CPU) de que todas
-                // las CPUs fueron desalojadas
-                int32_t confirmacion;
-                recv(fd, &confirmacion, sizeof(int32_t), MSG_WAITALL);
-
-                // Compactar con el delay configurado
-                log_info(logger, "## Inicio de compactación");
-                usleep((uint64_t)compaction_delay * 1000);
-                log_info(logger, "## Fin de compactación");
-
-                // Avisar a la CPU que terminó la compactación
-                int32_t fin = OP_FIN_COMPACTACION;
-                send(fd, &fin, sizeof(int32_t), 0);
+                solicitar_desalojo_para_compactar();
+                compactar_memoria();   // la real: mueve segmentos y fusiona huecos
             }
             
             pthread_mutex_lock(&mutex_huecos);

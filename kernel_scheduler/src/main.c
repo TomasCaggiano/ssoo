@@ -151,7 +151,8 @@ sem_t sem_cpu_libre;
 // SOCKETS
 // ==========================
 int fd_memory;
-
+int fd_escucha_compactacion;
+int fd_memory_compactacion = -1;
 int fd_escucha_io;
 int fd_escucha_cpu;
 int fd_escucha_interrupt;
@@ -1277,32 +1278,6 @@ sol.nombre);
      // NO liberar sem_cpu_libre
       break;
     }
-    case MOTIVO_COMPACTACION: {
-                log_info(logger, "## Inicio de compactación");
-
-                // Interrumpir cualquier otra CPU activa
-                // (con una sola CPU, exec_actual es null porque ya retornó)
-                // Con múltiples CPUs, habría que interrumpirlas todas aquí.
-
-                // Confirmar a la CPU que solicitó la compactación
-                // que puede proceder (todas las CPUs desalojadas)
-                int32_t ok = 0;
-                send(fd_cpu, &ok, sizeof(int32_t), 0);
-
-                // Esperar que la CPU avise que Memory terminó de compactar
-                // (no hay recv acá: la CPU vuelve a mandar un nuevo retorno
-                // cuando reintente el MEM_ALLOC después de la compactación)
-
-                // La CPU sigue ejecutando el mismo proceso (reintenta el alloc)
-                pthread_mutex_lock(&mutex_exec);
-                exec_actual = pcb;
-                pthread_mutex_unlock(&mutex_exec);
-
-                log_info(logger, "## Fin de compactación");
-
-                // No liberar sem_cpu_libre: la CPU sigue con este proceso
-                break;
-            }
 
             default:
                 printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
@@ -1538,7 +1513,7 @@ void* planificador_mediano(void* arg)
 
     return NULL;
 }
-
+/*
 void* escuchar_memory(void* arg) {
     int32_t evento;
 
@@ -1582,6 +1557,33 @@ void* escuchar_memory(void* arg) {
     }
 
     return NULL;
+}*/
+void* escuchar_eventos_memory(void* arg) {
+    int32_t evento;
+
+    while (1) {
+        if (recv(fd_memory_compactacion, &evento, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            printf("Se perdio el canal de eventos de Kernel Memory\n");
+            break;
+        }
+
+        if (evento == OP_INICIO_COMPACTACION) {
+            log_info(logger, "## Inicio de compactación");
+
+            // TODO multi-CPU: acá habria que desalojar a TODAS las CPUs
+            // conectadas y esperar la confirmacion de cada una. Con una
+            // sola CPU (checkpoint actual), la que pidio el MEM_ALLOC ya
+            // esta bloqueada esperando a Memory, asi que no hay nada mas
+            // que desalojar.
+
+            int32_t ok = 0;
+            send(fd_memory_compactacion, &ok, sizeof(int32_t), 0);
+
+            log_info(logger, "## Fin de compactación");
+        }
+    }
+
+    return NULL;
 }
 // ==========================
 // MAIN
@@ -1615,7 +1617,14 @@ if(logger == NULL){
     //pthread_t hilo_memory;
     //pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
     //pthread_detach(hilo_memory);
-
+    // ======================
+    // SERVERS
+    // ======================
+    fd_escucha_io = inicServ("4445");
+    fd_escucha_cpu = inicServ("4446");
+    fd_escucha_interrupt = inicServ(PUERTO_INTERRUPT);
+    fd_escucha_compactacion = inicServ(PUERTO_COMPACTACION);
+    printf("Servidor listo\n");
     // ======================
     // MEMORY
     // ======================
@@ -1624,19 +1633,20 @@ if(logger == NULL){
     if (fd_memory != -1) {
         handC(fd_memory, MODULO_KERNELSCHEDULER);
         log_info(logger, "## Conectado a Kernel Memory");
+        // NUEVO: aceptar la conexión que Memory abre de vuelta
+        // para pedir compactaciones.
+        fd_memory_compactacion = accept(fd_escucha_compactacion, NULL, NULL);
+        log_info(logger, "## Canal de compactación con Kernel Memory establecido");
+
+        pthread_t hilo_eventos_memory;
+        pthread_create(&hilo_eventos_memory, NULL, escuchar_eventos_memory, NULL);
+        pthread_detach(hilo_eventos_memory);
     } else {
         printf("ERROR: no se pudo conectar a Kernel Memory. Abortando.\n");
         return EXIT_FAILURE;
     }
 
-    // ======================
-    // SERVERS
-    // ======================
-    fd_escucha_io = inicServ("4445");
-    fd_escucha_cpu = inicServ("4446");
-    fd_escucha_interrupt = inicServ(PUERTO_INTERRUPT);
 
-    printf("Servidor listo\n");
 
     esperar_io();
 

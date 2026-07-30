@@ -391,6 +391,11 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         if (reg != NULL) {
             if (size == sizeof(uint8_t)) {
                 *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
+                if (strcmp(inst.opcode, "SET") == 0) {
+    printf("CPU: despues de SET %s = %u\n",
+           inst.op1,
+           *(uint8_t*)reg);
+}
             } else {
                 *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
             }
@@ -483,7 +488,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         void* reg_datos = get_registro(cpu, inst.op2, &size);
 
         if (reg_datos != NULL) {
-            leer_memoria_cpu(dir_fisica, reg_datos, size);
+            escribir_memoria_cpu(dir_fisica, reg_datos, size);
         }
 
         return 0;
@@ -718,7 +723,7 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
     int32_t operacion = OP_OBTENER_CONTEXTO;
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
-
+    
     int32_t estado;
     recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
     if (estado != 0) return -1;
@@ -764,7 +769,7 @@ int guardar_contexto(
     t_segmento* tabla,
     uint32_t cantidad) {
     int32_t operacion = OP_GUARDAR_CONTEXTO;
-
+    printf("CPU recibe AX=%u\n", cpu->AX);
     printf("CPU: OP_GUARDAR_CONTEXTO = %d\n", OP_GUARDAR_CONTEXTO);
     printf("CPU: enviando operacion = %d\n", operacion);
 
@@ -832,6 +837,9 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
     if (pedir_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, &cantidad_segmentos, &tam_max_segmento) == -1) {
         printf("Error al obtener contexto del PID %u\n", pid);
         retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_CONTEXTO);
+
+        printf("CPU: recibe -> PID=%u AX=%u PC=%u\n",
+       pid, cpu.AX, cpu.PC);
         return;
     }
 
@@ -843,6 +851,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         // instruccion.
         if (hay_interrupcion_para(pid)) {
             log_info(logger,"PID %u desalojado por interrupcion",pid);
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_INTERRUPTED);
             return;
@@ -853,6 +862,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
 
         if (fetch_instruccion(fd_kernel_memory, pid, cpu.PC, linea) == -1) {
             printf("Error al obtener instruccion de Kernel Memory\n");
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_FETCH);
             return;
@@ -906,6 +916,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             // SEG_FAULT: se trata como fin anormal del proceso.
             log_error(logger,"PID %u finalizado por SEGMENTATION FAULT",pid);
             printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_EXIT);
             return;
@@ -941,77 +952,44 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         }
 
         if (resultado == 3) {
-            cpu.PC++;
-            // MEM_ALLOC: se tramita contra Kernel Memory ANTES de avisarle
-            // al Scheduler (igual que en el original), y luego se devuelve
-            // el proceso para que vuelva a READY (no se bloquea).
-           int32_t estado;
-            recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
+    cpu.PC++;
 
-            // Si Memory no tiene hueco, pide compactación
-            if (estado == OP_INICIO_COMPACTACION) {
-                log_info(logger, "PID %u: Memory solicita compactación", pid);
+    int32_t op = OP_CREAR_SEGMENTO;
+    uint32_t id_segmento = atoi(inst.op1);
+    uint32_t tamanio = atoi(inst.op2);
 
-                // Guardar contexto y avisar al Scheduler
-                guardar_contexto(fd_kernel_memory, pid, &cpu,
-                                 tabla_segmentos, cantidad_segmentos);
+    send(fd_kernel_memory, &op, sizeof(int32_t), 0);
+    send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &id_segmento, sizeof(uint32_t), 0);
+    send(fd_kernel_memory, &tamanio, sizeof(uint32_t), 0);
 
-                t_cpu_return ret = { .pid = pid,
-                                     .motivo = MOTIVO_COMPACTACION };
-                send(fd_scheduler, &ret, sizeof(t_cpu_return), 0);
+    int32_t estado;
+    recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
 
-                // Esperar que el Scheduler confirme el desalojo de todas las CPUs
-                int32_t ok_scheduler;
-                recv(fd_scheduler, &ok_scheduler, sizeof(int32_t), MSG_WAITALL);
+    log_info(logger,"MEM_ALLOC estado=%d",estado);
 
-                // Confirmar a Memory que puede compactar
-                int32_t ok_memory = 0;
-                send(fd_kernel_memory, &ok_memory, sizeof(int32_t), 0);
+    if (estado == 0)
+    {
+        recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].id, sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].base, sizeof(uint32_t), MSG_WAITALL);
+        recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].limite, sizeof(uint32_t), MSG_WAITALL);
 
-                // Esperar que Memory avise que terminó
-                int32_t fin;
-                recv(fd_kernel_memory, &fin, sizeof(int32_t), MSG_WAITALL);
+        cantidad_segmentos++;
 
-                // Memory terminó → reintentar el alloc desde el principio
-                // No incrementamos PC porque el MEM_ALLOC no se completó aún
-                cpu.PC--;   // revertir el PC++ que se hizo antes
-                if (pedir_contexto(fd_kernel_memory, pid, &cpu,
-                                   tabla_segmentos, &cantidad_segmentos,
-                                   &tam_max_segmento) == -1) {
-                    retornar_al_scheduler(fd_scheduler, pid,
-                                         MOTIVO_ERROR_CONTEXTO);
-                    return;
-                }
-                limpiar_interrupciones_pendientes();
-                continue;   // reintentar el ciclo desde el fetch
-            }
+        log_info(logger,
+            "Nuevo segmento id=%u base=%u limite=%u",
+            tabla_segmentos[cantidad_segmentos-1].id,
+            tabla_segmentos[cantidad_segmentos-1].base,
+            tabla_segmentos[cantidad_segmentos-1].limite
+        );
+    }
 
-            log_info(logger,"MEM_ALLOC estado=%d",estado);
+    printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
-            if (estado == 0)
-            {
-                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].id, sizeof(uint32_t), MSG_WAITALL);
-
-                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].base, sizeof(uint32_t), MSG_WAITALL);
-
-                recv(fd_kernel_memory, &tabla_segmentos[cantidad_segmentos].limite, sizeof(uint32_t), MSG_WAITALL);
-
-                cantidad_segmentos++;
-
-                log_info(logger,
-    "Nuevo segmento id=%u base=%u limite=%u",
-    tabla_segmentos[cantidad_segmentos-1].id,
-    tabla_segmentos[cantidad_segmentos-1].base,
-    tabla_segmentos[cantidad_segmentos-1].limite
-);
-            }
-
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
-
-            guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
-            retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
-            return;
-        }
+    guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
+    retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
+    return;
+}
  
         if (resultado == 4) {
             cpu.PC++;
@@ -1088,6 +1066,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             // MUTEX_LOCK: el Scheduler decide si el proceso sigue (mutex
             // libre) o se bloquea (mutex ocupado).
             cpu.PC++;
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu,
                              tabla_segmentos, cantidad_segmentos);
 
@@ -1131,6 +1110,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             // desbloquea un proceso en espera (con herencia de prioridad
             // resuelta del lado Scheduler), y devuelve el PID a ejecutar.
             cpu.PC++;
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu,
                              tabla_segmentos, cantidad_segmentos);
 
@@ -1167,6 +1147,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
 
         if (resultado == 8) {
             cpu.PC++;
+            
             guardar_contexto(fd_kernel_memory, pid, &cpu,
                              tabla_segmentos, cantidad_segmentos);
 
