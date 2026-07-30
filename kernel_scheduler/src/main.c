@@ -1138,7 +1138,9 @@ pthread_mutex_unlock(&mutex_exec);
                 int32_t ok = 0;
                 send(fd_cpu, &ok, sizeof(int32_t), 0);
                 send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-
+                pthread_mutex_lock(&mutex_exec);
+exec_actual = pcb;
+pthread_mutex_unlock(&mutex_exec);
                 // No liberamos sem_cpu_libre: la CPU sigue con el mismo proceso.
                 break;
             }
@@ -1160,6 +1162,9 @@ pcb->pid);
                     int32_t bloqueado = 0;
                     send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
                     send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    pthread_mutex_lock(&mutex_exec);
+exec_actual = pcb;
+pthread_mutex_unlock(&mutex_exec);
                     break;
                 }
 
@@ -1178,6 +1183,9 @@ sol.nombre);
                     int32_t bloqueado = 0;
                     send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
                     send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    pthread_mutex_lock(&mutex_exec);
+exec_actual = pcb;
+pthread_mutex_unlock(&mutex_exec);
                     // No liberamos sem_cpu_libre
                 } else {
                     // Mutex ocupado: el proceso se bloquea
@@ -1238,6 +1246,9 @@ pcb->pid);
                     int32_t ok = 0;
                     send(fd_cpu, &ok, sizeof(int32_t), 0);
                     send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    pthread_mutex_lock(&mutex_exec);
+                    exec_actual = pcb;
+                    pthread_mutex_unlock(&mutex_exec);
                     break;
                 }
 
@@ -1271,6 +1282,9 @@ sol.nombre);
                 int32_t ok = 0;
                 send(fd_cpu, &ok, sizeof(int32_t), 0);
                 send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                pthread_mutex_lock(&mutex_exec);
+exec_actual = pcb;
+pthread_mutex_unlock(&mutex_exec);
                 // No liberamos sem_cpu_libre
                 break;
             }

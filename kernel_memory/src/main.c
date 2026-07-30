@@ -1629,12 +1629,37 @@ void *atender_cliente_memory(void *arg)
         return NULL;
     }
     else if (tipo_modulo == MODULO_SWAP) {
-        fd_swap = fd;
-        log_info(logger, "## SWAP Conectado - FD: %d", fd);
-        int32_t ok = 0;
-        send(fd, &ok, sizeof(int32_t), 0);
-        return NULL;
+    fd_swap = fd;
+    log_info(logger, "## SWAP Conectado - FD: %d", fd);
+    int32_t ok = 0;
+    send(fd, &ok, sizeof(int32_t), 0);
+
+    // SWAP manda OP_INFO_SWAP una única vez, apenas se conecta, antes
+    // de pasar a resolver pedidos de lectura/escritura. Lo leemos acá
+    // mismo, sincrónicamente, y NO entramos al while(1) genérico de
+    // abajo: a partir de este punto el fd es de uso SALIENTE exclusivo
+    // (kernel_memory manda OP_ESCRIBIR_SWAP/OP_LEER_SWAP desde
+    // escribir_en_swap/leer_de_swap, protegido por mutex_socket_swap).
+    int32_t operacion_info;
+    recv(fd, &operacion_info, sizeof(int32_t), MSG_WAITALL);
+
+    if (operacion_info == OP_INFO_SWAP) {
+        recv(fd, &swap_block_size, sizeof(int), MSG_WAITALL);
+        recv(fd, &swap_total_size, sizeof(int), MSG_WAITALL);
+
+        cantidad_bloques_swap = swap_total_size / swap_block_size;
+
+        free(bloques_swap_ocupados);
+        bloques_swap_ocupados = calloc(cantidad_bloques_swap, sizeof(bool));
+
+        printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
+               swap_block_size, swap_total_size, cantidad_bloques_swap);
+    } else {
+        log_error(logger, "Se esperaba OP_INFO_SWAP y se recibio %d", operacion_info);
     }
+
+    return NULL;
+}
 
     while (1)
     {
