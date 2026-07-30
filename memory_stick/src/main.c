@@ -101,6 +101,32 @@ void atender_escritura(int fd, t_memory_stick* stick, t_log* logger) {
     free(buffer);
 }
 
+void atender_operaciones_stick(int fd, t_memory_stick* stick, t_log* logger) {
+    while (1) {
+        int32_t operacion;
+
+        int recibidos = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
+
+        if (recibidos <= 0) {
+            break;
+        }
+
+        switch (operacion) {
+            case OP_LEER_MEMORIA:
+                atender_lectura(fd, stick, logger);
+                break;
+
+            case OP_ESCRIBIR_MEMORIA:
+                atender_escritura(fd, stick, logger);
+                break;
+
+            default:
+                enviar_estado(fd, -1);
+                break;
+        }
+    }
+}
+
 void* atender_cliente_memory_stick(void* arg) {
     t_cliente_stick* cliente = (t_cliente_stick*) arg;
     t_log* logger = cliente->logger;
@@ -130,31 +156,28 @@ void* atender_cliente_memory_stick(void* arg) {
         log_info(logger, "## CPU %u Conectada", id_cpu);
     }
 
-    while (1) {
-        int32_t operacion;
-
-        int recibidos = recv(fd, &operacion, sizeof(int32_t), MSG_WAITALL);
-
-        if (recibidos <= 0) {
-            break;
-        }
-
-        switch (operacion) {
-            case OP_LEER_MEMORIA:
-                atender_lectura(fd, stick, logger);
-                break;
-
-            case OP_ESCRIBIR_MEMORIA:
-                atender_escritura(fd, stick, logger);
-                break;
-
-            default:
-                enviar_estado(fd, -1);
-                break;
-        }
-    }
+    atender_operaciones_stick(fd, stick, logger);
 
     close(fd);
+    return NULL;
+}
+
+// Hilo dedicado exclusivamente al socket contra Kernel Memory (el que se
+// abrió al arrancar, MODULO_MEMORIASTICK). Kernel Memory reutiliza ese
+// mismo fd para mandar OP_LEER_MEMORIA/OP_ESCRIBIR_MEMORIA en cualquier
+// momento (compactacion, STDIN, STDOUT), asi que alguien tiene que
+// quedarse escuchandolo para siempre, igual que con cada conexion de CPU.
+void* atender_kernel_memory(void* arg) {
+    t_cliente_stick* cliente = (t_cliente_stick*) arg;
+    t_log* logger = cliente->logger;
+    int fd = cliente->fd;
+    t_memory_stick* stick = cliente->stick;
+
+    free(cliente);
+
+    atender_operaciones_stick(fd, stick, logger);
+
+    log_info(logger, "Se perdio la conexion con Kernel Memory");
     return NULL;
 }
 
@@ -237,7 +260,19 @@ if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0
 
 log_info(logger, "Memory Stick: puerto asignado = %u", puerto_asignado);
 log_info(logger, "## Conectado a Kernel Memory");
+    // A partir de aca, Kernel Memory puede mandarnos OP_LEER_MEMORIA /
+    // OP_ESCRIBIR_MEMORIA por este mismo fd en cualquier momento
+    // (compactacion, reenvio de STDIN/STDOUT). Sin este hilo, esos
+    // pedidos quedan sin respuesta para siempre y Kernel Memory se
+    // cuelga esperando.
+    t_cliente_stick* cliente_km = malloc(sizeof(t_cliente_stick));
+    cliente_km->fd = fd_kernel_memory;
+    cliente_km->stick = &stick;
+    cliente_km->logger = logger;
 
+    pthread_t hilo_km;
+    pthread_create(&hilo_km, NULL, atender_kernel_memory, cliente_km);
+    pthread_detach(hilo_km);
     char puerto_str[16];
     sprintf(puerto_str, "%u", puerto_asignado);
 

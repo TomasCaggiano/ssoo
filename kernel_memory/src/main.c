@@ -343,7 +343,7 @@ t_hueco *worst_fit(uint32_t tamanio)
 
 bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, uint32_t tamanio)
 {
-    printf("COMPACTACION: moviendo segmento base_vieja=%u base_nueva=%u tam=%u\n", base_vieja, base_nueva, tamanio);
+    log_info(logger, "COMPACTACION: moviendo segmento base_vieja=%u base_nueva=%u tam=%u", base_vieja, base_nueva, tamanio);
     if (tamanio == 0) return true;
     if (base_vieja == base_nueva) return true;
     if (!memory_stick_conectado()) return false;
@@ -1339,6 +1339,8 @@ int suspender_proceso_en_swap(uint32_t pid)
      * Ahora liberamos la memoria física.
      */
 
+    pthread_mutex_lock(&mutex_contextos);
+
     pthread_mutex_lock(&mutex_huecos);
 
     for(int i = 0; i < list_size(contexto->segmentos); i++)
@@ -1356,8 +1358,8 @@ int suspender_proceso_en_swap(uint32_t pid)
 
     pthread_mutex_unlock(&mutex_huecos);
 
-    pthread_mutex_lock(&mutex_contextos);
     list_clean_and_destroy_elements(contexto->segmentos, free);
+
     pthread_mutex_unlock(&mutex_contextos);
 
     pthread_mutex_lock(&mutex_procesos_suspendidos);
@@ -1650,6 +1652,16 @@ void *atender_cliente_memory(void *arg)
         send(fd, &puerto_asignado, sizeof(uint32_t), 0);
 
         log_info(logger,"## Memory Stick de %u bytes Conectada - Puerto: %u",tamanio_stick,puerto_asignado);
+
+        // Este fd pasa a ser un socket de USO SALIENTE: a partir de ahora
+        // kernel_memory es quien manda OP_LEER_MEMORIA/OP_ESCRIBIR_MEMORIA
+        // por acá (ver mover_segmento_en_memory_stick,
+        // reenviar_lectura_a_memory_stick, reenviar_escritura_a_memory_stick),
+        // todos protegidos por mutex_memory_sticks. Si este hilo sigue de
+        // largo hacia el while(1) de abajo, quedan DOS hilos leyendo el
+        // mismo socket en paralelo y las respuestas del Memory Stick se
+        // reparten al azar entre ambos, corrompiendo el protocolo.
+        return NULL;
     }
     else if (tipo_modulo == MODULO_SWAP) {
         fd_swap = fd;
