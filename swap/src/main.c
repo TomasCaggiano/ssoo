@@ -54,7 +54,7 @@ int main(int argc, char* argv[])
     log_info(logger, "SWAP iniciado");
 
 
-    int fd_conexion = creaConex("127.0.0.1", "4444");
+    int fd_conexion = creaConex(IP_MEMORY, "4444");
 
     if(fd_conexion == -1){
         log_error(logger, "No se pudo conectar con Kernel Memory");

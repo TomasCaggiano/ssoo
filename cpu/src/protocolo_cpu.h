@@ -33,7 +33,9 @@ typedef enum {
     MOTIVO_MUTEX_CREATE,   // ← nuevo
     MOTIVO_MUTEX_LOCK,     // ← nuevo
     MOTIVO_MUTEX_UNLOCK,   // ← nuevo
-    MOTIVO_INIT_PROC       // ← nuevo
+    MOTIVO_INIT_PROC,     // ← nuevo
+    MOTIVO_SEG_FAULT,
+    MOTIVO_COMPACTACION    
 } t_motivo_retorno;
 
 // Paquete extra que la CPU manda después de MOTIVO_MUTEX_*
@@ -82,6 +84,7 @@ typedef struct {
     uint32_t tipo;               // t_io_tipo
     uint32_t parametro_numerico; // cantidad (STDIN) o milisegundos (SLEEP)
     uint32_t tamanio_datos;      // bytes del buffer que sigue (solo STDOUT)
+    uint32_t direccion_fisica;    
 } t_solicitud_io;
 
 // ===================== Canal de interrupcion (puerto nuevo) =====================
@@ -97,7 +100,7 @@ typedef struct {
 // cliente (se conecta una vez al arrancar, igual que hace con Scheduler,
 // Kernel Memory y Memory Stick).
 #define PUERTO_INTERRUPT "4448"
-
+#define PUERTO_COMPACTACION "4449"
 // Mensaje que manda el Scheduler por este socket: el pid a desalojar.
 // La CPU lo compara contra el pid que esta ejecutando actualmente; si
 // coincide, corta el ciclo de instrucciones en la proxima oportunidad

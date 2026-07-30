@@ -10,6 +10,12 @@ typedef enum {
     MODULO_IO
 }t_modulo;
 
+#define IP_SCHEDULER "127.0.0.1"
+#define IP_MEMORY    "127.0.0.1"
+#define IP_SWAP      "127.0.0.1"
+#define IP_IO        "127.0.0.1"
+#define IP_STICK     "127.0.0.1"
+#define IP_CPU       "127.0.0.1"
 typedef enum {
     OP_FETCH = 1,
     OP_ESPACIO_LIBRE = 2,  
@@ -30,7 +36,9 @@ typedef enum {
     OP_MUTEX_CREATE = 17,
     OP_MUTEX_LOCK   = 18,
     OP_MUTEX_UNLOCK = 19,
-    OP_INIT_PROC    = 20
+    OP_INIT_PROC    = 20,
+    OP_INICIO_COMPACTACION = 21,  
+    OP_FIN_COMPACTACION    = 22 
 } t_operacion;
 
 
