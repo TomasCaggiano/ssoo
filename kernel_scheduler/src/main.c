@@ -95,7 +95,8 @@ typedef struct {
     char path[256];
     int cpu_asignada;  // id de la CPU que lo esta ejecutando (valido solo en EXEC)
         uint32_t stdin_direccion_fisica;  
-    uint32_t stdin_cantidad;          
+    uint32_t stdin_cantidad;
+    uint32_t quantum_gen;          
 } t_pcb;
 
 t_pcb* buscar_en_block(uint32_t pid);
@@ -415,6 +416,7 @@ t_pcb* crear_pcb(uint32_t pid, const char* path) {
     pcb->prioridad = 0;
     pcb->prioridad_heredada = -1;
     pcb->cpu_asignada = -1;
+    pcb->quantum_gen = 0;
     strncpy(pcb->path, path, sizeof(pcb->path) - 1);
     pcb->path[sizeof(pcb->path) - 1] = '\0';
 
@@ -732,7 +734,7 @@ void suspender_en_memory(uint32_t pid)
     pthread_mutex_unlock(&mutex_fd_memory);
 }
 
-void dessuspender_en_memory(uint32_t pid)
+int dessuspender_en_memory(uint32_t pid)
 {
     int32_t op = OP_DESSUSPENDER_PROCESO;
     pthread_mutex_lock(&mutex_fd_memory);
@@ -742,6 +744,7 @@ void dessuspender_en_memory(uint32_t pid)
     int32_t ok;
     recv(fd_memory,&ok,sizeof(int32_t),MSG_WAITALL);
     pthread_mutex_unlock(&mutex_fd_memory);
+    return ok;
 }
 
 typedef struct{
@@ -813,27 +816,32 @@ nombre_estado(anterior));
 // interrumpe igual que en una expropiacion por prioridad.
 typedef struct {
     uint32_t pid;
+    uint32_t gen_esperada;
 } t_arg_quantum;
 
 void* vigilar_quantum(void* arg) {
     t_arg_quantum* a = (t_arg_quantum*) arg;
     uint32_t pid_vigilado = a->pid;
+    uint32_t gen_esperada = a->gen_esperada;
     free(a);
 
     usleep(rr_quantum_ms * 1000);
 
     pthread_mutex_lock(&mutex_exec);
-    int sigue_en_exec = (exec_actual != NULL && exec_actual->pid == pid_vigilado);
+    int sigue_siendo_valido = (exec_actual != NULL
+                                && exec_actual->pid == pid_vigilado
+                                && exec_actual->quantum_gen == gen_esperada);
     pthread_mutex_unlock(&mutex_exec);
 
-    if (sigue_en_exec) {
+    if (sigue_siendo_valido) {
         log_info(logger,
-"## (%u) - Desalojado por fin de quantum",
-pid_vigilado);
+            "## (%u) - Desalojado por fin de quantum",
+            pid_vigilado);
         enviar_interrupcion(pid_vigilado);
     }
-    // Si ya no esta en EXEC (termino antes, se bloqueo por IO, etc.) no
-    // hacemos nada: la interrupcion ya no tiene sentido.
+    // Si no coincide la generación, este timer es "viejo" (corresponde
+    // a una entrada a EXEC anterior de este mismo PID) y lo descartamos
+    // sin loguear ni interrumpir nada.
 
     return NULL;
 }
@@ -844,8 +852,15 @@ void lanzar_vigilante_quantum_si_corresponde(t_pcb* pcb) {
 
     if (!es_rr) return;
 
+    uint32_t gen_actual;
+    pthread_mutex_lock(&mutex_exec);
+    pcb->quantum_gen++;          // <-- NUEVO: nueva generación para esta entrada a EXEC
+    gen_actual = pcb->quantum_gen;
+    pthread_mutex_unlock(&mutex_exec);
+
     t_arg_quantum* arg = malloc(sizeof(t_arg_quantum));
     arg->pid = pcb->pid;
+    arg->gen_esperada = gen_actual;   // <-- NUEVO
 
     pthread_t hilo;
     pthread_create(&hilo, NULL, vigilar_quantum, arg);
@@ -1511,17 +1526,31 @@ void* planificador_mediano(void* arg)
         sem_wait(&sem_ready_suspendido);
 
         pthread_mutex_lock(&mutex_ready_suspendido);
-
         t_pcb* pcb = queue_pop(cola_ready_suspendido);
-
         pthread_mutex_unlock(&mutex_ready_suspendido);
 
         if(pcb == NULL)
             continue;
 
-        dessuspender_en_memory(pcb->pid);
+        int resultado = dessuspender_en_memory(pcb->pid);
 
-        pasar_a_ready(pcb);
+        if (resultado == 0) {
+            pasar_a_ready(pcb);
+        } else {
+            // Memory no pudo restaurar el proceso (sin espacio, o falló
+            // la escritura al Memory Stick). NO lo mandamos a READY:
+            // eso terminaría en SEGFAULT porque sus segmentos no están
+            // realmente en memoria. Lo devolvemos a la cola de
+            // suspendidos para reintentar cuando haya espacio.
+            log_warning(logger,
+                "## (%u) No se pudo desuspender, permanece SUSPENDIDO",
+                pcb->pid);
+
+            pcb->estado = READY_SUSPENDED;
+            pthread_mutex_lock(&mutex_ready_suspendido);
+            queue_push(cola_ready_suspendido, pcb);
+            pthread_mutex_unlock(&mutex_ready_suspendido);
+        }
     }
 
     return NULL;

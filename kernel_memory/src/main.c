@@ -87,7 +87,7 @@ pthread_mutex_t mutex_contextos;
 
 t_list *huecos_libres;
 pthread_mutex_t mutex_huecos;
-
+pthread_mutex_t mutex_compactacion_global;
 t_list *memory_sticks;
 pthread_mutex_t mutex_memory_sticks;
 
@@ -343,7 +343,9 @@ t_hueco *worst_fit(uint32_t tamanio)
 
 bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, uint32_t tamanio)
 {
-    log_info(logger, "COMPACTACION: moviendo segmento base_vieja=%u base_nueva=%u tam=%u", base_vieja, base_nueva, tamanio);
+    log_info(logger, "COMPACTACION: moviendo segmento base_vieja=%u base_nueva=%u tam=%u",
+             base_vieja, base_nueva, tamanio);
+
     if (tamanio == 0) return true;
     if (base_vieja == base_nueva) return true;
     if (!memory_stick_conectado()) return false;
@@ -351,67 +353,25 @@ bool mover_segmento_en_memory_stick(uint32_t base_vieja, uint32_t base_nueva, ui
     void *buffer = malloc(tamanio);
     if (buffer == NULL) return false;
 
-    pthread_mutex_lock(&mutex_memory_sticks);
+    // leer_memoria_interna / escribir_memoria_interna YA parten la
+    // operacion en varios Memory Sticks si el rango lo requiere (ver
+    // reenviar_lectura_a_memory_stick / reenviar_escritura_a_memory_stick,
+    // que usan la misma logica). La version anterior de esta funcion
+    // buscaba un UNICO stick para origen y otro para destino, lo que
+    // rompia si el segmento cruzaba el limite de un stick individual
+    // (como en este caso: 32 bytes escritos en un stick de 16).
+    int resultado_lectura = leer_memoria_interna(base_vieja, tamanio, buffer);
 
-    // Encontrar stick origen
-    t_memory_stick* stick_origen = NULL;
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        t_memory_stick* s = list_get(memory_sticks, i);
-        if (base_vieja >= s->base && base_vieja < s->base + s->tamanio) {
-            stick_origen = s;
-            break;
-        }
-    }
-
-    // Encontrar stick destino
-    t_memory_stick* stick_destino = NULL;
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        t_memory_stick* s = list_get(memory_sticks, i);
-        if (base_nueva >= s->base && base_nueva < s->base + s->tamanio) {
-            stick_destino = s;
-            break;
-        }
-    }
-
-    if (stick_origen == NULL || stick_destino == NULL) {
-        pthread_mutex_unlock(&mutex_memory_sticks);
+    if (resultado_lectura != 0) {
         free(buffer);
         return false;
     }
 
-    int32_t operacion;
-    int32_t estado;
+    int resultado_escritura = escribir_memoria_interna(base_nueva, tamanio, buffer);
 
-    // Leer de origen
-    uint32_t dir_local_origen = base_vieja - stick_origen->base;
-    operacion = OP_LEER_MEMORIA;
-    printf("COMPACTACION: enviando OP_LEER_MEMORIA al stick origen\n");
-    send(stick_origen->fd, &operacion, sizeof(int32_t), 0);
-    send(stick_origen->fd, &dir_local_origen, sizeof(uint32_t), 0);
-    send(stick_origen->fd, &tamanio, sizeof(uint32_t), 0);
-    printf("COMPACTACION: esperando respuesta del stick...\n");
-    recv(stick_origen->fd, &estado, sizeof(int32_t), MSG_WAITALL);
-    printf("COMPACTACION: recibi estado=%d\n", estado);
-    if (estado != 0) {
-        pthread_mutex_unlock(&mutex_memory_sticks);
-        free(buffer);
-        return false;
-    }
-
-    recv(stick_origen->fd, buffer, tamanio, MSG_WAITALL);
-
-    // Escribir en destino
-    uint32_t dir_local_destino = base_nueva - stick_destino->base;
-    operacion = OP_ESCRIBIR_MEMORIA;
-    send(stick_destino->fd, &operacion, sizeof(int32_t), 0);
-    send(stick_destino->fd, &dir_local_destino, sizeof(uint32_t), 0);
-    send(stick_destino->fd, &tamanio, sizeof(uint32_t), 0);
-    send(stick_destino->fd, buffer, tamanio, 0);
-    recv(stick_destino->fd, &estado, sizeof(int32_t), MSG_WAITALL);
-
-    pthread_mutex_unlock(&mutex_memory_sticks);
     free(buffer);
-    return estado == 0;
+
+    return resultado_escritura == 0;
 }
 
 static bool comparar_huecos_por_base(void* a, void* b)
@@ -831,14 +791,15 @@ void recibir_contexto(int fd, t_contexto *ctx)
 }
 
 void escribir_en_swap(uint32_t bloque, void* buffer) {
+    pthread_mutex_lock(&mutex_socket_swap);
     int32_t op = OP_ESCRIBIR_SWAP;
-
     send(fd_swap, &op, sizeof(int32_t), 0);
     send(fd_swap, &bloque, sizeof(uint32_t), 0);
     send(fd_swap, buffer, swap_block_size, 0);
 
     int32_t ok;
     recv(fd_swap, &ok, sizeof(int32_t), MSG_WAITALL);
+    pthread_mutex_unlock(&mutex_socket_swap);
 
     printf("## Escritura del bloque: %u\n", bloque);
 }
@@ -969,12 +930,12 @@ int escribir_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
 }
 
 void leer_de_swap(uint32_t bloque, void* buffer) {
+    pthread_mutex_lock(&mutex_socket_swap);
     int32_t op = OP_LEER_SWAP;
-
     send(fd_swap, &op, sizeof(int32_t), 0);
     send(fd_swap, &bloque, sizeof(uint32_t), 0);
-
     recv(fd_swap, buffer, swap_block_size, MSG_WAITALL);
+    pthread_mutex_unlock(&mutex_socket_swap);
 
     printf("## Lectura del bloque: %u\n", bloque);
 }
@@ -1131,7 +1092,11 @@ int reservar_espacio_fisico(uint32_t tamanio, uint32_t* base)
         }
         pthread_mutex_unlock(&mutex_huecos);
 
-        if(intento == 0) compactar_memoria();
+        if(intento == 0) {
+            pthread_mutex_lock(&mutex_compactacion_global);
+            compactar_memoria();
+            pthread_mutex_unlock(&mutex_compactacion_global);
+        }
     }
     return -1;
 }
@@ -1668,6 +1633,7 @@ void *atender_cliente_memory(void *arg)
         log_info(logger, "## SWAP Conectado - FD: %d", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
+        return NULL;
     }
 
     while (1)
@@ -1797,18 +1763,30 @@ void *atender_cliente_memory(void *arg)
                 break;
             }
 
-             pthread_mutex_lock(&mutex_huecos);
+           pthread_mutex_lock(&mutex_huecos);
             bool hay_espacio = hay_espacio_contiguo(tamanio);
             pthread_mutex_unlock(&mutex_huecos);
 
            if (!hay_espacio)
             {
-                solicitar_desalojo_para_compactar();
-                compactar_memoria();   // la real: mueve segmentos y fusiona huecos
+                pthread_mutex_lock(&mutex_compactacion_global);
+
+                // Re-chequear: mientras esperabamos el lock, otro hilo
+                // pudo haber compactado y liberado espacio suficiente.
+                pthread_mutex_lock(&mutex_huecos);
+                hay_espacio = hay_espacio_contiguo(tamanio);
+                pthread_mutex_unlock(&mutex_huecos);
+
+                if (!hay_espacio)
+                {
+                    solicitar_desalojo_para_compactar();
+                    compactar_memoria();
+                }
+
+                pthread_mutex_unlock(&mutex_compactacion_global);
             }
             
             pthread_mutex_lock(&mutex_huecos);
-
             t_hueco *hueco = seleccionar_hueco(tamanio);
 
             if (hueco == NULL)
@@ -2122,6 +2100,7 @@ if (logger == NULL) {
     pthread_mutex_init(&mutex_programas, NULL);
     pthread_mutex_init(&mutex_memory_sticks, NULL);
     pthread_mutex_init(&mutex_huecos, NULL);
+    pthread_mutex_init(&mutex_compactacion_global, NULL); 
     procesos_suspendidos = list_create();
     pthread_mutex_init(&mutex_bloques_swap, NULL);
     pthread_mutex_init(&mutex_procesos_suspendidos, NULL);
