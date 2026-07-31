@@ -175,6 +175,7 @@ uint32_t id_cpu_conectada;
 // ==========================
 // LECTURA DE CONFIG
 // ==========================
+void manejar_bsod(void);
 t_pcb* sacar_mejor_candidato_ready_suspendido(void);
 t_algoritmo_global parsear_algoritmo_global(char* str) {
     if (strcmp(str, "FIFO") == 0) return ALGO_FIFO;
@@ -1612,6 +1613,76 @@ void* escuchar_memory(void* arg) {
 
     return NULL;
 }*/
+void finalizar_pcb_por_bsod(t_pcb* pcb) {
+    if (pcb == NULL) return;
+    log_info(logger,
+        "## (%u) finalizó su ejecución con motivo de %s",
+        pcb->pid, "BSOD");
+    free(pcb);
+}
+
+void manejar_bsod(void) {
+
+    log_error(logger, "## Blue Screen of Death - Memoria corrupta, finalizando todos los Procesos");
+
+    // EXEC
+    pthread_mutex_lock(&mutex_exec);
+    if (exec_actual != NULL) {
+        finalizar_pcb_por_bsod(exec_actual);
+        exec_actual = NULL;
+    }
+    pthread_mutex_unlock(&mutex_exec);
+
+    // NEW
+    pthread_mutex_lock(&mutex_new);
+    while (!queue_is_empty(cola_new)) {
+        finalizar_pcb_por_bsod(queue_pop(cola_new));
+    }
+    pthread_mutex_unlock(&mutex_new);
+
+    // READY (todas las colas de prioridad)
+    pthread_mutex_lock(&mutex_ready);
+    for (int i = 0; i < cantidad_colas; i++) {
+        while (!queue_is_empty(colas_prioridad[i])) {
+            finalizar_pcb_por_bsod(queue_pop(colas_prioridad[i]));
+        }
+    }
+    pthread_mutex_unlock(&mutex_ready);
+
+    // BLOCK
+    pthread_mutex_lock(&mutex_blocked);
+    while (list_size(lista_blocked) > 0) {
+        finalizar_pcb_por_bsod(list_remove(lista_blocked, 0));
+    }
+    pthread_mutex_unlock(&mutex_blocked);
+
+    // BLOCKED_SUSPENDED
+    pthread_mutex_lock(&mutex_block_suspendido);
+    while (!queue_is_empty(cola_block_suspendido)) {
+        finalizar_pcb_por_bsod(queue_pop(cola_block_suspendido));
+    }
+    pthread_mutex_unlock(&mutex_block_suspendido);
+
+    // READY_SUSPENDED
+    pthread_mutex_lock(&mutex_ready_suspendido);
+    while (list_size(cola_ready_suspendido) > 0) {
+        finalizar_pcb_por_bsod(list_remove(cola_ready_suspendido, 0));
+    }
+    pthread_mutex_unlock(&mutex_ready_suspendido);
+
+    // EXIT (los que ya habían terminado antes del BSOD, liberar igual)
+    pthread_mutex_lock(&mutex_exit);
+    while (!queue_is_empty(cola_exit)) {
+        free(queue_pop(cola_exit));
+    }
+    pthread_mutex_unlock(&mutex_exit);
+
+    log_error(logger, "## Kernel Scheduler finalizando por BSOD");
+    printf("*** BSOD: Kernel Memory desconectado/memoria corrupta. Kernel Scheduler finalizando. ***\n");
+
+    log_destroy(logger);
+    exit(EXIT_FAILURE);
+}
 void* escuchar_eventos_memory(void* arg) {
     int32_t evento;
 
@@ -1639,6 +1710,8 @@ void* escuchar_eventos_memory(void* arg) {
     // Dispara el reintento de desuspensión: llegó de Kernel Memory,
     // no de "alguien entró a SUSP.READY".
     sem_post(&sem_ready_suspendido);
+}else if (evento == OP_BSOD) {
+    manejar_bsod();   // termina el proceso adentro, no hay return normal
 }
     }
 
