@@ -11,7 +11,7 @@
 #include <signal.h>
 #include "protocolo_cpu.h"
 #include <commons/log.h>
-#define IP_STICK "192.168.3.14" 
+//#define IP_STICK "192.168.3.14" 
 #define PUERTO_KERNEL_MEMORY "4444"
 #define PUERTO_SCHEDULER     "4446"
 #define MAX_LINE 128
