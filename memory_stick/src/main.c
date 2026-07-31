@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <signal.h>
 #include <commons/log.h>
 #define PUERTO_KERNEL_MEMORY "4444"
 
@@ -182,6 +183,7 @@ void* atender_kernel_memory(void* arg) {
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     saludar("memory_stick");
 
     if (argc < 3) {

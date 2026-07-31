@@ -609,6 +609,72 @@ int avisar_finalizacion_proceso(uint32_t pid)
 // ==========================
 // EXIT
 // ==========================
+void finalizar_por_bsod(void) {
+
+    log_error(logger, "## Blue Screen of Death recibido - Finalizando todos los procesos");
+
+    // EXEC
+    pthread_mutex_lock(&mutex_exec);
+    if (exec_actual != NULL) {
+        log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", exec_actual->pid);
+        free(exec_actual);
+        exec_actual = NULL;
+    }
+    pthread_mutex_unlock(&mutex_exec);
+
+    // NEW
+    pthread_mutex_lock(&mutex_new);
+    while (!queue_is_empty(cola_new)) {
+        t_pcb* pcb = queue_pop(cola_new);
+        log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+        free(pcb);
+    }
+    pthread_mutex_unlock(&mutex_new);
+
+    // READY (todas las colas de prioridad)
+    pthread_mutex_lock(&mutex_ready);
+    for (int i = 0; i < cantidad_colas; i++) {
+        while (!queue_is_empty(colas_prioridad[i])) {
+            t_pcb* pcb = queue_pop(colas_prioridad[i]);
+            log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+            free(pcb);
+        }
+    }
+    pthread_mutex_unlock(&mutex_ready);
+
+    // BLOCK
+    pthread_mutex_lock(&mutex_blocked);
+    while (list_size(lista_blocked) > 0) {
+        t_pcb* pcb = list_remove(lista_blocked, 0);
+        log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+        free(pcb);
+    }
+    pthread_mutex_unlock(&mutex_blocked);
+
+    // READY_SUSPENDED
+    pthread_mutex_lock(&mutex_ready_suspendido);
+    while (!queue_is_empty(cola_ready_suspendido)) {
+        t_pcb* pcb = queue_pop(cola_ready_suspendido);
+        log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+        free(pcb);
+    }
+    pthread_mutex_unlock(&mutex_ready_suspendido);
+
+    // BLOCKED_SUSPENDED
+    pthread_mutex_lock(&mutex_block_suspendido);
+    while (!queue_is_empty(cola_block_suspendido)) {
+        t_pcb* pcb = queue_pop(cola_block_suspendido);
+        log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+        free(pcb);
+    }
+    pthread_mutex_unlock(&mutex_block_suspendido);
+
+    log_error(logger, "## Blue Screen of Death - Kernel Scheduler finalizando");
+    printf("*** BSOD: Kernel Memory se desconectó. Kernel Scheduler finalizando. ***\n");
+
+    log_destroy(logger);
+    exit(EXIT_FAILURE);
+}
 void pasar_a_exit(t_pcb* pcb, const char* motivo) {
     log_info(logger,
 "## (%u) finalizó su ejecución con motivo de %s",
@@ -876,7 +942,7 @@ t_mutex_sistema* buscar_mutex(const char* nombre) {
 }
 
 t_pcb* buscar_pcb_por_pid(uint32_t pid) {
-    // Busca en todas las colas
+    // Busca en EXEC
     pthread_mutex_lock(&mutex_exec);
     if (exec_actual && exec_actual->pid == pid) {
         t_pcb* r = exec_actual;
@@ -885,6 +951,7 @@ t_pcb* buscar_pcb_por_pid(uint32_t pid) {
     }
     pthread_mutex_unlock(&mutex_exec);
 
+    // Busca en BLOCK
     pthread_mutex_lock(&mutex_blocked);
     for (int i = 0; i < list_size(lista_blocked); i++) {
         t_pcb* p = list_get(lista_blocked, i);
@@ -895,15 +962,31 @@ t_pcb* buscar_pcb_por_pid(uint32_t pid) {
     }
     pthread_mutex_unlock(&mutex_blocked);
 
+    // Busca en READY (todas las colas de prioridad)
     pthread_mutex_lock(&mutex_ready);
-    for (int i = 0; i < cantidad_colas; i++) {
-        // queue no tiene iterador directo; usamos list interno si aplica
-        // simplificamos: buscamos solo en blocked y exec que es donde
-        // puede estar el dueño de un mutex
+    t_pcb* encontrado = NULL;
+
+    for (int i = 0; i < cantidad_colas && encontrado == NULL; i++) {
+        int n = queue_size(colas_prioridad[i]);
+
+        for (int j = 0; j < n; j++) {
+            t_pcb* pcb = queue_pop(colas_prioridad[i]);
+
+            if (pcb->pid == pid && encontrado == NULL) {
+                encontrado = pcb;
+            }
+
+            // lo volvemos a encolar en todos los casos, para no
+            // perder el orden ni sacarlo realmente de READY:
+            // esta función solo debe DEVOLVER el puntero, no
+            // remover al proceso de la cola.
+            queue_push(colas_prioridad[i], pcb);
+        }
     }
+
     pthread_mutex_unlock(&mutex_ready);
 
-    return NULL;
+    return encontrado;
 }
 
 // Aplica herencia de prioridad: si el solicitante tiene mayor prioridad
@@ -1626,16 +1709,14 @@ void* escuchar_eventos_memory(void* arg) {
         if (evento == OP_INICIO_COMPACTACION) {
             log_info(logger, "## Inicio de compactación");
 
-            // TODO multi-CPU: acá habria que desalojar a TODAS las CPUs
-            // conectadas y esperar la confirmacion de cada una. Con una
-            // sola CPU (checkpoint actual), la que pidio el MEM_ALLOC ya
-            // esta bloqueada esperando a Memory, asi que no hay nada mas
-            // que desalojar.
-
             int32_t ok = 0;
             send(fd_memory_compactacion, &ok, sizeof(int32_t), 0);
 
             log_info(logger, "## Fin de compactación");
+        }
+        else if (evento == OP_BSOD) {
+            finalizar_por_bsod();
+            // no vuelve: finalizar_por_bsod() hace exit()
         }
     }
 

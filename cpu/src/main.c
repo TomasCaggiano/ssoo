@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
-
+#include <signal.h>
 #include "protocolo_cpu.h"
 #include <commons/log.h>
 #define PUERTO_KERNEL_MEMORY "4444"
@@ -1257,6 +1257,7 @@ int obtener_memory_sticks(
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     saludar("cpu");
     if (argc < 3) {
         printf("Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
@@ -1290,7 +1291,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     uint32_t id_cpu = 1;
 
     if (argc >= 2) {
-        uint32_t id_cpu = atoi(argv[2]);
+        id_cpu = atoi(argv[2]);
     }
 
     int fd_scheduler = creaConex(

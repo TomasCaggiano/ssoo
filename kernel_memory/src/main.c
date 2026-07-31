@@ -11,6 +11,7 @@
 #include <commons/collections/list.h>
 #include <commons/log.h>
 #include <errno.h>
+#include <signal.h>
 #include "protocolo_cpu.h"
 #define MAX_LINE 128
 typedef struct
@@ -128,7 +129,7 @@ strdup("EXIT") (también heap, también debe liberarse), para que
 el contrato de "siempre liberar lo que devuelve esta función"
 sea uniforme y no haya que distinguir casos.
 */
-
+void notificar_bsod_y_morir(t_memory_stick* stick);
 void leer_config(const char *path_config)
 {
     FILE *f = fopen(path_config, "r");
@@ -590,27 +591,36 @@ void reenviar_lectura_a_memory_stick(int fd_cliente)
 
         int32_t op = OP_LEER_MEMORIA;
 
-        send(stick->fd, &op, sizeof(int32_t), 0);
+        if (send(stick->fd, &op, sizeof(int32_t), 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer_total);
+            notificar_bsod_y_morir(&copia);
+        }
         send(stick->fd, &dir_local, sizeof(uint32_t), 0);
         send(stick->fd, &bytes_a_leer, sizeof(uint32_t), 0);
 
-        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+        if (recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer_total);
+            notificar_bsod_y_morir(&copia);
+        }
 
         if (estado != 0)
         {
             pthread_mutex_unlock(&mutex_memory_sticks);
-
             free(buffer_total);
-
             send(fd_cliente, &estado, sizeof(int32_t), 0);
             return;
         }
 
-        recv(stick->fd,
-             (char *)buffer_total + offset,
-             bytes_a_leer,
-             MSG_WAITALL);
-
+        if (recv(stick->fd, (char *)buffer_total + offset, bytes_a_leer, MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer_total);
+            notificar_bsod_y_morir(&copia);
+        }
         direccion_actual += bytes_a_leer;
         offset += bytes_a_leer;
         bytes_restantes -= bytes_a_leer;
@@ -684,16 +694,27 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
 
         int32_t op = OP_ESCRIBIR_MEMORIA;
 
-        send(stick->fd, &op, sizeof(int32_t), 0);
-
+        if (send(stick->fd, &op, sizeof(int32_t), 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer);
+            notificar_bsod_y_morir(&copia);
+        }
         send(stick->fd, &dir_local, sizeof(uint32_t), 0);
-
         send(stick->fd, &escribir, sizeof(uint32_t), 0);
+        if (send(stick->fd, (char*)buffer + offset, escribir, 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer);
+            notificar_bsod_y_morir(&copia);
+        }
 
-        send(stick->fd,
-        (char*)buffer + offset,escribir,0);
-
-        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+        if (recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            free(buffer);
+            notificar_bsod_y_morir(&copia);
+        }
 
         if(estado!=0)
             break;
@@ -815,47 +836,50 @@ int leer_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
     while(bytes_restantes > 0)
     {
         t_memory_stick* stick = NULL;
-
-        for(int i = 0; i < list_size(memory_sticks); i++)
-        {
+        for(int i = 0; i < list_size(memory_sticks); i++) {
             t_memory_stick* actual = list_get(memory_sticks, i);
-
-            if(direccion_actual >= actual->base &&
-               direccion_actual < actual->base + actual->tamanio)
-            {
+            if(direccion_actual >= actual->base && direccion_actual < actual->base + actual->tamanio) {
                 stick = actual;
                 break;
             }
         }
 
-        if(stick == NULL)
-        {
+        if(stick == NULL) {
             pthread_mutex_unlock(&mutex_memory_sticks);
             return -1;
         }
 
         uint32_t direccion_local = direccion_actual - stick->base;
         uint32_t disponibles = stick->tamanio - direccion_local;
-
-        uint32_t bytes_a_leer =
-            bytes_restantes < disponibles ? bytes_restantes : disponibles;
+        uint32_t bytes_a_leer = bytes_restantes < disponibles ? bytes_restantes : disponibles;
 
         int32_t operacion = OP_LEER_MEMORIA;
 
-        send(stick->fd, &operacion, sizeof(int32_t), 0);
+        if (send(stick->fd, &operacion, sizeof(int32_t), 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
         send(stick->fd, &direccion_local, sizeof(uint32_t), 0);
         send(stick->fd, &bytes_a_leer, sizeof(uint32_t), 0);
 
         int32_t estado;
-        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+        if (recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
 
-        if(estado != 0)
-        {
+        if(estado != 0) {
             pthread_mutex_unlock(&mutex_memory_sticks);
             return -1;
         }
 
-        recv(stick->fd, (char*)buffer + offset, bytes_a_leer, MSG_WAITALL);
+        if (recv(stick->fd, (char*)buffer + offset, bytes_a_leer, MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
 
         direccion_actual += bytes_a_leer;
         offset += bytes_a_leer;
@@ -863,7 +887,6 @@ int leer_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
     }
 
     pthread_mutex_unlock(&mutex_memory_sticks);
-
     return 0;
 }
 
@@ -878,43 +901,46 @@ int escribir_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
     while(bytes_restantes > 0)
     {
         t_memory_stick* stick = NULL;
-
-        for(int i = 0; i < list_size(memory_sticks); i++)
-        {
+        for(int i = 0; i < list_size(memory_sticks); i++) {
             t_memory_stick* actual = list_get(memory_sticks, i);
-
-            if(direccion_actual >= actual->base &&
-               direccion_actual < actual->base + actual->tamanio)
-            {
+            if(direccion_actual >= actual->base && direccion_actual < actual->base + actual->tamanio) {
                 stick = actual;
                 break;
             }
         }
 
-        if(stick == NULL)
-        {
+        if(stick == NULL) {
             pthread_mutex_unlock(&mutex_memory_sticks);
             return -1;
         }
 
         uint32_t direccion_local = direccion_actual - stick->base;
         uint32_t disponibles = stick->tamanio - direccion_local;
-
-        uint32_t bytes_a_escribir =
-            bytes_restantes < disponibles ? bytes_restantes : disponibles;
+        uint32_t bytes_a_escribir = bytes_restantes < disponibles ? bytes_restantes : disponibles;
 
         int32_t operacion = OP_ESCRIBIR_MEMORIA;
 
-        send(stick->fd, &operacion, sizeof(int32_t), 0);
+        if (send(stick->fd, &operacion, sizeof(int32_t), 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
         send(stick->fd, &direccion_local, sizeof(uint32_t), 0);
         send(stick->fd, &bytes_a_escribir, sizeof(uint32_t), 0);
-        send(stick->fd, (char*)buffer + offset, bytes_a_escribir, 0);
+        if (send(stick->fd, (char*)buffer + offset, bytes_a_escribir, 0) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
 
         int32_t estado;
-        recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL);
+        if (recv(stick->fd, &estado, sizeof(int32_t), MSG_WAITALL) <= 0) {
+            t_memory_stick copia = *stick;
+            pthread_mutex_unlock(&mutex_memory_sticks);
+            notificar_bsod_y_morir(&copia);
+        }
 
-        if(estado != 0)
-        {
+        if(estado != 0) {
             pthread_mutex_unlock(&mutex_memory_sticks);
             return -1;
         }
@@ -925,7 +951,6 @@ int escribir_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
     }
 
     pthread_mutex_unlock(&mutex_memory_sticks);
-
     return 0;
 }
 
@@ -1550,6 +1575,50 @@ void solicitar_desalojo_para_compactar(void)
 
     pthread_mutex_unlock(&mutex_scheduler_compactacion);
 }
+#define INTERVALO_CHEQUEO_STICK_MS 1000
+
+static t_memory_stick* stick_buscado_por_puntero;
+
+bool mismo_puntero_stick(void* elemento) {
+    return (t_memory_stick*) elemento == stick_buscado_por_puntero;
+}
+
+void* vigilar_memory_stick(void* arg) {
+    t_memory_stick* stick = (t_memory_stick*) arg;
+
+    while (1) {
+        usleep(INTERVALO_CHEQUEO_STICK_MS * 1000);
+
+        pthread_mutex_lock(&mutex_memory_sticks);
+        stick_buscado_por_puntero = stick;
+        bool sigue_existiendo = (list_find(memory_sticks, mismo_puntero_stick) != NULL);
+        pthread_mutex_unlock(&mutex_memory_sticks);
+
+        if (!sigue_existiendo) {
+            // Otro hilo (una operación de lectura/escritura activa)
+            // ya detectó la caída y disparó el BSOD antes que nosotros.
+            break;
+        }
+
+        char buffer_peek;
+        int resultado = recv(stick->fd, &buffer_peek, 1,
+                              MSG_PEEK | MSG_DONTWAIT);
+
+        if (resultado == 0) {
+            t_memory_stick copia = *stick;
+            notificar_bsod_y_morir(&copia);
+            break;
+        }
+
+        if (resultado < 0 && errno != EWOULDBLOCK && errno != EAGAIN) {
+            t_memory_stick copia = *stick;
+            notificar_bsod_y_morir(&copia);
+            break;
+        }
+    }
+
+    return NULL;
+}
 
 void *atender_cliente_memory(void *arg)
 {
@@ -1617,6 +1686,13 @@ void *atender_cliente_memory(void *arg)
         send(fd, &puerto_asignado, sizeof(uint32_t), 0);
 
         log_info(logger,"## Memory Stick de %u bytes Conectada - Puerto: %u",tamanio_stick,puerto_asignado);
+
+        // NUEVO: hilo vigía para detectar si este stick se desconecta
+        // "en frío" (sin que haya una operación de lectura/escritura
+        // en curso contra él). Ver vigilar_memory_stick().
+        pthread_t hilo_vigia_stick;
+        pthread_create(&hilo_vigia_stick, NULL, vigilar_memory_stick, nuevo);
+        pthread_detach(hilo_vigia_stick);
 
         // Este fd pasa a ser un socket de USO SALIENTE: a partir de ahora
         // kernel_memory es quien manda OP_LEER_MEMORIA/OP_ESCRIBIR_MEMORIA
@@ -2091,13 +2167,49 @@ void *atender_cliente_memory(void *arg)
     close(fd);
     return NULL;
 }
+pthread_mutex_t mutex_bsod = PTHREAD_MUTEX_INITIALIZER;
+int bsod_en_curso = 0;
+
+// Se llama la PRIMERA vez que un recv()/send() contra un Memory Stick
+// indica que el socket se cayó. Notifica al Scheduler y termina este
+// proceso: si la memoria está corrupta, Kernel Memory tampoco puede
+// seguir operando.
+void notificar_bsod_y_morir(t_memory_stick* stick) {
+
+    pthread_mutex_lock(&mutex_bsod);
+    if (bsod_en_curso) {
+        // Otro hilo ya está en este camino (p.ej. dos operaciones
+        // concurrentes pegaron contra el mismo stick caído). Dejamos
+        // que sea el primero el que termine el proceso.
+        pthread_mutex_unlock(&mutex_bsod);
+        while (1) pause();
+    }
+    bsod_en_curso = 1;
+    pthread_mutex_unlock(&mutex_bsod);
+
+    log_error(logger,
+        "## Memory Stick desconectado (base=%u tamanio=%u) - Memoria corrupta",
+        stick ? stick->base : 0, stick ? stick->tamanio : 0);
+
+    if (fd_scheduler_compactacion != -1) {
+        int32_t aviso = OP_BSOD;
+        send(fd_scheduler_compactacion, &aviso, sizeof(int32_t), 0);
+    }
+
+    log_error(logger, "## Blue Screen of Death - Kernel Memory finalizando");
+    printf("*** BSOD: Memory Stick desconectado. Kernel Memory finalizando. ***\n");
+
+    log_destroy(logger);
+    exit(EXIT_FAILURE);
+}
 
 //---------------------------//
 // -------- MAIN ----------- //
 //---------------------------//
 
 int main(int argc, char *argv[])
-{
+{   
+    signal(SIGPIPE, SIG_IGN);
     saludar("kernel_memory");
     logger = log_create("kernel_memory.log", "KERNEL_MEMORY", true, LOG_LEVEL_INFO);
 
