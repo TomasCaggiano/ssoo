@@ -178,7 +178,7 @@ void* atender_kernel_memory(void* arg) {
 
     atender_operaciones_stick(fd, stick, logger);
 
-    log_warning(logger, "Se perdio la conexion con Kernel Memory");
+    log_info(logger, "Se perdio la conexion con Kernel Memory");
     return NULL;
 }
 
@@ -210,7 +210,7 @@ int main(int argc, char* argv[]) {
         config_destroy(config);
         return EXIT_FAILURE;
     }
-
+    
 log_info(logger, "LOG_LEVEL: %s", log_level);
 log_info(logger, "MEMORY_DELAY: %d", memory_delay);
 
@@ -250,18 +250,19 @@ pthread_mutex_init(&stick.mutex, NULL);
 
     log_info(logger, "Memory Stick: tamaño enviado = %u", stick.tamanio);
 
-    uint32_t puerto_asignado;
-
-    if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-        log_error(logger, "No se recibió puerto asignado por Kernel Memory");
-        free(stick.memoria);
-        close(fd_kernel_memory);
-        return EXIT_FAILURE;
-    }
-
-    log_info(logger, "Memory Stick: puerto asignado = %u", puerto_asignado);
-
     log_info(logger, "## Conectado a Kernel Memory");
+
+uint32_t puerto_asignado;
+
+if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+    log_error(logger, "No se recibió puerto asignado por Kernel Memory");
+    free(stick.memoria);
+    close(fd_kernel_memory);
+    return EXIT_FAILURE;
+}
+
+log_info(logger, "Memory Stick: puerto asignado = %u", puerto_asignado);
+log_info(logger, "## Conectado a Kernel Memory");
     // A partir de aca, Kernel Memory puede mandarnos OP_LEER_MEMORIA /
     // OP_ESCRIBIR_MEMORIA por este mismo fd en cualquier momento
     // (compactacion, reenvio de STDIN/STDOUT). Sin este hilo, esos
