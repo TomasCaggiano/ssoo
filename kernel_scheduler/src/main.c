@@ -171,7 +171,7 @@ int fd_io_sleep;
 // solo fd de interrupcion tambien.
 int fd_interrupt_cpu;
 uint32_t id_cpu_conectada;
-
+pthread_mutex_t mutex_interrupt_cpu;
 // ==========================
 // LECTURA DE CONFIG
 // ==========================
@@ -350,7 +350,7 @@ void iniciar_mutexes() {
     pthread_mutex_init(&mutex_ready_suspendido, NULL);
     pthread_mutex_init(&mutex_exit, NULL);
     pthread_mutex_init(&mutex_fd_memory, NULL);
-
+    pthread_mutex_init(&mutex_interrupt_cpu, NULL);
     lista_blocked = list_create();
     pthread_mutex_init(&mutex_blocked, NULL);
 
@@ -487,7 +487,11 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
 // corresponda segun pcb->cpu_asignada.
 void enviar_interrupcion(uint32_t pid) {
 
-    if (fd_interrupt_cpu == -1) {
+    pthread_mutex_lock(&mutex_interrupt_cpu);
+    int fd = fd_interrupt_cpu;
+    pthread_mutex_unlock(&mutex_interrupt_cpu);
+
+    if (fd == -1) {
         log_info(logger, "ADVERTENCIA: se quiso interrumpir PID %u pero no hay canal de interrupcion activo\n", pid);
         return;
     }
@@ -495,7 +499,7 @@ void enviar_interrupcion(uint32_t pid) {
     t_interrupcion msg;
     msg.pid = pid;
 
-    send(fd_interrupt_cpu, &msg, sizeof(t_interrupcion), 0);
+    send(fd, &msg, sizeof(t_interrupcion), 0);
 
     log_info(logger, "[INTERRUPT] Enviada orden de desalojo para PID %u\n", pid);
 }
@@ -1462,13 +1466,23 @@ void esperar_interrupt_cpu() {
 
     log_info(logger, "Esperando canal de interrupcion de la CPU...\n");
 
-    fd_interrupt_cpu = accept(fd_escucha_interrupt, NULL, NULL);
+    int fd = accept(fd_escucha_interrupt, NULL, NULL);
+    uint32_t id_cpu;
 
-    recv(fd_interrupt_cpu, &id_cpu_conectada, sizeof(uint32_t), MSG_WAITALL);
+    recv(fd, &id_cpu, sizeof(uint32_t), MSG_WAITALL);
+
+    pthread_mutex_lock(&mutex_interrupt_cpu);
+    fd_interrupt_cpu = fd;
+    id_cpu_conectada = id_cpu;
+    pthread_mutex_unlock(&mutex_interrupt_cpu);
 
     log_info(logger, "Canal de interrupcion conectado (CPU id=%u)\n", id_cpu_conectada);
 }
-
+void* hilo_esperar_interrupt_cpu(void* arg) {
+    esperar_interrupt_cpu();
+    log_info(logger, "## CPU %u Conectada (canal de interrupcion)\n", id_cpu_conectada);
+    return NULL;
+}
 // ==========================
 // LARGO PLAZO
 // ==========================
@@ -1771,7 +1785,7 @@ if(logger == NULL){
     iniciar_semaforos();
 
     fd_interrupt_cpu = -1;
-
+    
     //pthread_t hilo_memory;
     //pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
     //pthread_detach(hilo_memory);
@@ -1824,10 +1838,10 @@ if(logger == NULL){
 
     // El canal de interrupcion se conecta DESPUES del canal principal de
     // la CPU (mismo orden en que la CPU lo hace en su main()).
-    esperar_interrupt_cpu();
-log_info(logger,
-         "## CPU %u Conectada",
-         id_cpu_conectada);
+
+      pthread_t hilo_interrupt_accept;
+    pthread_create(&hilo_interrupt_accept, NULL, hilo_esperar_interrupt_cpu, NULL);
+    pthread_detach(hilo_interrupt_accept);
     // ======================
     // HILO CPU
     // ======================
