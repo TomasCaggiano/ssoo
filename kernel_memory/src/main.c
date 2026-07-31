@@ -130,6 +130,7 @@ el contrato de "siempre liberar lo que devuelve esta función"
 sea uniforme y no haya que distinguir casos.
 */
 void notificar_bsod_y_morir(t_memory_stick* stick);
+void avisar_scheduler_memoria_liberada(void); 
 void leer_config(const char *path_config)
 {
     FILE *f = fopen(path_config, "r");
@@ -478,7 +479,7 @@ void compactar_memoria()
 
    
     usleep(compaction_delay * 1000);   // esperar el delay configurado
-    
+   avisar_scheduler_memoria_liberada(); 
 }
 
 bool menor_segmento(void *a, void *b)
@@ -1575,6 +1576,15 @@ void solicitar_desalojo_para_compactar(void)
 
     pthread_mutex_unlock(&mutex_scheduler_compactacion);
 }
+void avisar_scheduler_memoria_liberada(void)
+{
+    if (fd_scheduler_compactacion == -1) return; // Scheduler todavía no conectó este canal
+
+    pthread_mutex_lock(&mutex_scheduler_compactacion);
+    int32_t aviso = OP_MEMORIA_LIBERADA;
+    send(fd_scheduler_compactacion, &aviso, sizeof(int32_t), 0);
+    pthread_mutex_unlock(&mutex_scheduler_compactacion);
+}
 #define INTERVALO_CHEQUEO_STICK_MS 1000
 
 static t_memory_stick* stick_buscado_por_puntero;
@@ -1686,7 +1696,7 @@ void *atender_cliente_memory(void *arg)
         send(fd, &puerto_asignado, sizeof(uint32_t), 0);
 
         log_info(logger,"## Memory Stick de %u bytes Conectada - Puerto: %u",tamanio_stick,puerto_asignado);
-
+        avisar_scheduler_memoria_liberada();
         // NUEVO: hilo vigía para detectar si este stick se desconecta
         // "en frío" (sin que haya una operación de lectura/escritura
         // en curso contra él). Ver vigilar_memory_stick().
@@ -2052,7 +2062,7 @@ void *atender_cliente_memory(void *arg)
 
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
-
+            avisar_scheduler_memoria_liberada();
             break;
         }
 
