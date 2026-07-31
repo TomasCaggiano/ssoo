@@ -187,7 +187,7 @@ int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
     if (argc < 3) {
-    printf("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
+    log_info(logger, ("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
     return EXIT_FAILURE;
 }
 
@@ -197,7 +197,7 @@ t_memory_stick stick;
 t_config* config = config_create(archivo_config);
 
 if (config == NULL) {
-    printf("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
+    log_info(logger, ("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
     return EXIT_FAILURE;
 }
 
@@ -206,7 +206,7 @@ int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
 t_log* logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level_from_string(log_level));
 
 if (logger == NULL) {
-    printf("No se pudo crear el logger\n");
+    log_info(logger, ("No se pudo crear el logger\n");
     config_destroy(config);
     return EXIT_FAILURE;
 }

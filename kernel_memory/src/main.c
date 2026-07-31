@@ -171,11 +171,11 @@ void leer_config(const char *path_config)
 
     fclose(f);
 
-    printf("CONFIG: TAM_MAX_SEGMENTO=%u\n",    tam_max_segmento);
-    printf("CONFIG: ALLOCATION_STRATEGY=%s\n", algoritmo_asignacion);
-    printf("CONFIG: INSTRUCTION_DELAY=%u\n",   instruction_delay);
-    printf("CONFIG: COMPACTION_DELAY=%u\n",    compaction_delay);
-    printf("CONFIG: SCRIPTS_BASEPATH=%s\n",    scripts_basepath);
+    log_info(logger, "CONFIG: TAM_MAX_SEGMENTO=%u\n",    tam_max_segmento);
+    log_info(logger, "CONFIG: ALLOCATION_STRATEGY=%s\n", algoritmo_asignacion);
+    log_info(logger, "CONFIG: INSTRUCTION_DELAY=%u\n",   instruction_delay);
+    log_info(logger, "CONFIG: COMPACTION_DELAY=%u\n",    compaction_delay);
+    log_info(logger, "CONFIG: SCRIPTS_BASEPATH=%s\n",    scripts_basepath);
 }
 
 char *obtener_instruccion(uint32_t pid, uint32_t pc)
@@ -264,7 +264,7 @@ void cargar_programa_en_memoria(uint32_t pid, char *path)
              scripts_basepath,
              path);
 
-    printf("MEMORY: intentando abrir '%s'\n",
+    log_info(logger, "MEMORY: intentando abrir '%s'\n",
            ruta_completa);
 
     FILE *f = fopen(ruta_completa, "r");
@@ -489,14 +489,14 @@ bool menor_segmento(void *a, void *b)
 
 bool hay_espacio_contiguo(uint32_t size)
 {
-    printf("MEMORY: buscando hueco para %u bytes\n", size);
-    printf("MEMORY: cantidad de huecos = %d\n", list_size(huecos_libres));
+    log_info(logger, "MEMORY: buscando hueco para %u bytes\n", size);
+    log_info(logger, "MEMORY: cantidad de huecos = %d\n", list_size(huecos_libres));
 
     for (int i = 0; i < list_size(huecos_libres); i++)
     {
         t_hueco *h = list_get(huecos_libres, i);
 
-        printf("Hueco %d: base=%u tamaño=%u\n",
+        log_info(logger, "Hueco %d: base=%u tamaño=%u\n",
                i, h->base, h->tamanio);
 
         if (h->tamanio >= size)
@@ -631,7 +631,7 @@ void reenviar_lectura_a_memory_stick(int fd_cliente)
 
     send(fd_cliente, buffer_total, tamanio, 0);
 
-    printf("## PID: %u - Lectura - Dir. Fisica: %u - Tamaño: %u\n",
+    log_info(logger, "## PID: %u - Lectura - Dir. Fisica: %u - Tamaño: %u\n",
            pid,
            direccion,
            tamanio);
@@ -729,7 +729,7 @@ void reenviar_escritura_a_memory_stick(int fd_cliente)
     pthread_mutex_unlock(&mutex_memory_sticks);
     send(fd_cliente, &estado, sizeof(int32_t),0);
 
-    printf("## PID: %u - Escritura - Dir. Fisica: %u - Tamaño: %u\n",pid,direccion,tamanio);
+    log_info(logger, "## PID: %u - Escritura - Dir. Fisica: %u - Tamaño: %u\n",pid,direccion,tamanio);
 
     free(buffer);
 }
@@ -747,18 +747,18 @@ void enviar_contexto(int fd, t_contexto *ctx)
     send(fd, &ctx->EDX, sizeof(uint32_t), 0);
     send(fd, &ctx->SI, sizeof(uint32_t), 0);
     send(fd, &ctx->DI, sizeof(uint32_t), 0);
-    printf("MEMORY: envia -> PID=%u AX=%u PC=%u\n",
+    log_info(logger, "MEMORY: envia -> PID=%u AX=%u PC=%u\n",
        ctx->pid, ctx->AX, ctx->PC);
     uint32_t cantidad = list_size(ctx->segmentos);
     send(fd, &cantidad, sizeof(uint32_t), 0);
 
-    printf("MEMORY: enviando %u segmentos\n", cantidad);
+    log_info(logger, "MEMORY: enviando %u segmentos\n", cantidad);
 
     for (int i = 0; i < cantidad; i++)
     {
         t_segmento *seg = list_get(ctx->segmentos, i);
 
-        printf("MEMORY: envio segmento %u base=%u limite=%u\n",
+        log_info(logger, "MEMORY: envio segmento %u base=%u limite=%u\n",
            seg->id, seg->base, seg->limite);
 
         send(fd, &seg->id, sizeof(uint32_t), 0);
@@ -783,12 +783,12 @@ void recibir_contexto(int fd, t_contexto *ctx)
     recv(fd, &ctx->EDX, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->SI, sizeof(uint32_t), MSG_WAITALL);
     recv(fd, &ctx->DI, sizeof(uint32_t), MSG_WAITALL);
-    printf("MEMORY: recibe -> PID=%u AX=%u PC=%u\n",
+    log_info(logger, "MEMORY: recibe -> PID=%u AX=%u PC=%u\n",
        ctx->pid, ctx->AX, ctx->PC);
     uint32_t cantidad;
     recv(fd, &cantidad, sizeof(uint32_t), MSG_WAITALL);
 
-    printf("MEMORY: CPU devolvio %u segmentos\n", cantidad);
+    log_info(logger, "MEMORY: CPU devolvio %u segmentos\n", cantidad);
 
     list_clean_and_destroy_elements(ctx->segmentos, free);
 
@@ -823,7 +823,7 @@ void escribir_en_swap(uint32_t bloque, void* buffer) {
     recv(fd_swap, &ok, sizeof(int32_t), MSG_WAITALL);
     pthread_mutex_unlock(&mutex_socket_swap);
 
-    printf("## Escritura del bloque: %u\n", bloque);
+    log_info(logger, "## Escritura del bloque: %u\n", bloque);
 }
 
 int leer_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer)
@@ -963,7 +963,7 @@ void leer_de_swap(uint32_t bloque, void* buffer) {
     recv(fd_swap, buffer, swap_block_size, MSG_WAITALL);
     pthread_mutex_unlock(&mutex_socket_swap);
 
-    printf("## Lectura del bloque: %u\n", bloque);
+    log_info(logger, "## Lectura del bloque: %u\n", bloque);
 }
 
 int reservar_bloque_swap(void)
@@ -1154,19 +1154,19 @@ int suspender_proceso_en_swap(uint32_t pid)
 {
     if(fd_swap == -1)
     {
-        printf("## Error suspendiendo PID %u: SWAP no conectado\n", pid);
+        log_info(logger, "## Error suspendiendo PID %u: SWAP no conectado\n", pid);
         return -1;
     }
 
     if(swap_block_size <= 0 || bloques_swap_ocupados == NULL)
     {
-        printf("## Error suspendiendo PID %u: SWAP no inicializado\n", pid);
+        log_info(logger, "## Error suspendiendo PID %u: SWAP no inicializado\n", pid);
         return -1;
     }
 
     if(proceso_esta_suspendido(pid))
     {
-        printf("## PID %u ya se encuentra suspendido\n", pid);
+        log_info(logger, "## PID %u ya se encuentra suspendido\n", pid);
         return 0;
     }
 
@@ -1174,7 +1174,7 @@ int suspender_proceso_en_swap(uint32_t pid)
 
     if(contexto == NULL)
     {
-        printf("## Error suspendiendo PID %u: contexto inexistente\n", pid);
+        log_info(logger, "## Error suspendiendo PID %u: contexto inexistente\n", pid);
         return -1;
     }
 
@@ -1192,7 +1192,7 @@ int suspender_proceso_en_swap(uint32_t pid)
 
     if(contar_bloques_libres_swap() < bloques_necesarios)
     {
-        printf("## Error suspendiendo PID %u: no hay espacio suficiente en SWAP\n", pid);
+        log_info(logger, "## Error suspendiendo PID %u: no hay espacio suficiente en SWAP\n", pid);
         return -1;
     }
 
@@ -1248,17 +1248,17 @@ int suspender_proceso_en_swap(uint32_t pid)
             return -1;
         }
 
-        printf("SUSPENSION: leyendo segmento %u del PID %u - base=%u tamanio=%u\n",
+        log_info(logger, "SUSPENSION: leyendo segmento %u del PID %u - base=%u tamanio=%u\n",
                id_segmento, pid, base, tamanio);
 
         int resultado_lectura = leer_memoria_interna(base, tamanio, datos_segmento);
 
-        printf("SUSPENSION: resultado lectura segmento %u = %d\n",
+        log_info(logger, "SUSPENSION: resultado lectura segmento %u = %d\n",
                id_segmento, resultado_lectura);
 
         if(resultado_lectura != 0)
         {
-            printf("## Error leyendo segmento %u del PID %u\n", id_segmento, pid);
+            log_info(logger, "## Error leyendo segmento %u del PID %u\n", id_segmento, pid);
             free(datos_segmento);
             destruir_proceso_suspendido(suspendido);
             return -1;
@@ -1296,11 +1296,11 @@ int suspender_proceso_en_swap(uint32_t pid)
 
             memcpy(buffer_bloque, (char*)datos_segmento + offset, bytes_validos);
 
-            printf("SUSPENSION: enviando bloque %d a SWAP\n", numero_bloque);
+            log_info(logger, "SUSPENSION: enviando bloque %d a SWAP\n", numero_bloque);
 
             escribir_en_swap(numero_bloque, buffer_bloque);
 
-            printf("SUSPENSION: bloque %d guardado en SWAP\n", numero_bloque);
+            log_info(logger, "SUSPENSION: bloque %d guardado en SWAP\n", numero_bloque);
 
             free(buffer_bloque);
 
@@ -1357,7 +1357,7 @@ int suspender_proceso_en_swap(uint32_t pid)
     list_add(procesos_suspendidos, suspendido);
     pthread_mutex_unlock(&mutex_procesos_suspendidos);
 
-    printf("## PID %u suspendido - Segmentos: %d - Bloques SWAP: %d\n",
+    log_info(logger, "## PID %u suspendido - Segmentos: %d - Bloques SWAP: %d\n",
            pid, cantidad_segmentos, bloques_necesarios);
 
     return 0;
@@ -1367,13 +1367,13 @@ int desuspender_proceso_de_swap(uint32_t pid)
 {
     if(fd_swap == -1)
     {
-        printf("## Error desuspendiendo PID %u: SWAP no conectado\n", pid);
+        log_info(logger, "## Error desuspendiendo PID %u: SWAP no conectado\n", pid);
         return -1;
     }
 
     if(swap_block_size <= 0)
     {
-        printf("## Error desuspendiendo PID %u: SWAP no inicializado\n", pid);
+        log_info(logger, "## Error desuspendiendo PID %u: SWAP no inicializado\n", pid);
         return -1;
     }
 
@@ -1381,7 +1381,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
     if(suspendido == NULL)
     {
-        printf("## Error desuspendiendo PID %u: el proceso no esta suspendido\n", pid);
+        log_info(logger, "## Error desuspendiendo PID %u: el proceso no esta suspendido\n", pid);
         return -1;
     }
 
@@ -1389,7 +1389,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
     if(contexto == NULL)
     {
-        printf("## Error desuspendiendo PID %u: contexto inexistente\n", pid);
+        log_info(logger, "## Error desuspendiendo PID %u: contexto inexistente\n", pid);
         return -1;
     }
 
@@ -1417,7 +1417,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
         if(reservar_espacio_fisico(segmento_suspendido->tamanio, &base_nueva) != 0)
         {
-            printf("## Error desuspendiendo PID %u: no hay memoria para el segmento %u\n",
+            log_info(logger, "## Error desuspendiendo PID %u: no hay memoria para el segmento %u\n",
                    pid, segmento_suspendido->id_segmento);
 
             free(segmento_nuevo);
@@ -1462,7 +1462,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
                 return -1;
             }
 
-            printf("DESUSPENSION: leyendo bloque %u de SWAP\n", bloque->numero_bloque);
+            log_info(logger, "DESUSPENSION: leyendo bloque %u de SWAP\n", bloque->numero_bloque);
 
             leer_de_swap(bloque->numero_bloque, buffer_bloque);
 
@@ -1487,7 +1487,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
         if(offset != segmento_suspendido->tamanio)
         {
-            printf("## Error desuspendiendo PID %u: faltan datos del segmento %u\n",
+            log_info(logger, "## Error desuspendiendo PID %u: faltan datos del segmento %u\n",
                    pid, segmento_suspendido->id_segmento);
 
             free(datos_segmento);
@@ -1503,7 +1503,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
         if(resultado_escritura != 0)
         {
-            printf("## Error restaurando segmento %u del PID %u en Memory Stick\n",
+            log_info(logger, "## Error restaurando segmento %u del PID %u en Memory Stick\n",
                    segmento_suspendido->id_segmento, pid);
 
             free(datos_segmento);
@@ -1511,7 +1511,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
             return -1;
         }
 
-        printf("DESUSPENSION: segmento %u restaurado - base=%u tamanio=%u\n",
+        log_info(logger, "DESUSPENSION: segmento %u restaurado - base=%u tamanio=%u\n",
                segmento_suspendido->id_segmento, base_nueva, segmento_suspendido->tamanio);
 
         free(datos_segmento);
@@ -1559,7 +1559,7 @@ int desuspender_proceso_de_swap(uint32_t pid)
      */
     destruir_proceso_suspendido(suspendido);
 
-    printf("## PID %u desuspendido - Segmentos restaurados: %d\n",
+    log_info(logger, "## PID %u desuspendido - Segmentos restaurados: %d\n",
            pid, cantidad_segmentos);
 
     return 0;
@@ -1738,7 +1738,7 @@ void *atender_cliente_memory(void *arg)
         free(bloques_swap_ocupados);
         bloques_swap_ocupados = calloc(cantidad_bloques_swap, sizeof(bool));
 
-        printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
+        log_info(logger, "## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
                swap_block_size, swap_total_size, cantidad_bloques_swap);
     } else {
         log_error(logger, "Se esperaba OP_INFO_SWAP y se recibio %d", operacion_info);
@@ -1779,7 +1779,7 @@ void *atender_cliente_memory(void *arg)
                 strncpy(respuesta, instr, MAX_LINE - 1);
                 free(instr);
             }
-            printf("## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
+            log_info(logger, "## PID: %u - Obtener instrucción: %u - Instrucción: %s\n", pid, pc, respuesta);
             send(fd, respuesta, MAX_LINE, 0);
             break;
         }
@@ -1797,7 +1797,7 @@ void *atender_cliente_memory(void *arg)
             pthread_mutex_unlock(&mutex_huecos);
 
             send(fd, &espacio_libre, sizeof(uint32_t), 0);
-            printf("## Espacio libre solicitado - Respondiendo: %u bytes\n", espacio_libre);
+            log_info(logger, "## Espacio libre solicitado - Respondiendo: %u bytes\n", espacio_libre);
             break;
         }
 
@@ -1810,7 +1810,7 @@ void *atender_cliente_memory(void *arg)
         // de mandar esta operacion.
         case OP_CREAR_PROCESO:
         {
-        printf("MEMORY: ENTRE A OP_CREAR_PROCESO\n");
+        log_info(logger, "MEMORY: ENTRE A OP_CREAR_PROCESO\n");
 
         uint32_t pid;
         recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
@@ -1820,7 +1820,7 @@ void *atender_cliente_memory(void *arg)
 
         path[255] = '\0';
 
-        printf("MEMORY: pid=%u path=%s\n", pid, path);
+        log_info(logger, "MEMORY: pid=%u path=%s\n", pid, path);
 
 
         t_contexto *ctx = contexto_crear(pid, path);
@@ -1833,7 +1833,7 @@ void *atender_cliente_memory(void *arg)
         pthread_mutex_unlock(&mutex_contextos);
 
 
-        printf("MEMORY: PROCESO %u CREADO\n", pid);
+        log_info(logger, "MEMORY: PROCESO %u CREADO\n", pid);
 
 
         // NUEVO
@@ -1841,7 +1841,7 @@ void *atender_cliente_memory(void *arg)
         int32_t resultado = 0;
         send(fd, &resultado, sizeof(int32_t), 0);
 
-        printf("MEMORY: OK enviado al Scheduler\n");
+        log_info(logger, "MEMORY: OK enviado al Scheduler\n");
 
 
         break;
@@ -1928,7 +1928,7 @@ void *atender_cliente_memory(void *arg)
             list_add(ctx->segmentos, seg);
             pthread_mutex_unlock(&mutex_contextos);
 
-            printf("## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
+            log_info(logger, "## PID: %u - Segmento Creado %u - Tamaño: %u\n", pid, id_segmento, tamanio);
 
             /* Enviar resultado */
             int32_t ok = 0;
@@ -1944,7 +1944,7 @@ void *atender_cliente_memory(void *arg)
 
         case OP_OBTENER_CONTEXTO:
         {
-            printf("MEMORY: ENTRE A OP_OBTENER_CONTEXTO\n");
+            log_info(logger, "MEMORY: ENTRE A OP_OBTENER_CONTEXTO\n");
 
             uint32_t pid;
             recv(fd, &pid, sizeof(uint32_t), MSG_WAITALL);
@@ -1954,7 +1954,7 @@ void *atender_cliente_memory(void *arg)
             t_contexto *ctx = contexto_buscar(pid);
 
             if(ctx == NULL){
-                printf("MEMORY: CONTEXTO NO ENCONTRADO\n");
+                log_info(logger, "MEMORY: CONTEXTO NO ENCONTRADO\n");
 
                 int32_t error = -1;
                 send(fd, &error, sizeof(int32_t), 0);
@@ -1989,7 +1989,7 @@ void *atender_cliente_memory(void *arg)
 
             recibir_contexto(fd, ctx);
 
-            printf("MEMORY: Contexto actualizado. PC=%u\n", ctx->PC);
+            log_info(logger, "MEMORY: Contexto actualizado. PC=%u\n", ctx->PC);
 
             // recibir_contexto() ya envía el OK a la CPU.
             // No enviar otro send() acá.
@@ -2044,7 +2044,7 @@ void *atender_cliente_memory(void *arg)
             hueco->base = seg->base;
             hueco->tamanio = seg->limite;
 
-            printf("MEMORY: Hueco liberado base=%u tamaño=%u\n", hueco->base, hueco->tamanio);
+            log_info(logger, "MEMORY: Hueco liberado base=%u tamaño=%u\n", hueco->base, hueco->tamanio);
             
             list_add(huecos_libres, hueco);
 
@@ -2055,7 +2055,7 @@ void *atender_cliente_memory(void *arg)
 
             pthread_mutex_unlock(&mutex_huecos);
 
-            printf("## PID: %u - Segmento Eliminado %u\n",
+            log_info(logger, "## PID: %u - Segmento Eliminado %u\n",
                 pid, id_segmento);
 
             free(seg);
@@ -2076,7 +2076,7 @@ void *atender_cliente_memory(void *arg)
         free(bloques_swap_ocupados);
         bloques_swap_ocupados = calloc(cantidad_bloques_swap, sizeof(bool));
 
-        printf("## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
+        log_info(logger, "## Info SWAP recibida - BLOCK_SIZE=%d, SWAP_SIZE=%d, BLOQUES=%d\n",
             swap_block_size, swap_total_size, cantidad_bloques_swap);
         break;
         }   
@@ -2098,7 +2098,7 @@ void *atender_cliente_memory(void *arg)
 
                 pthread_mutex_unlock(&mutex_memory_sticks);
 
-                printf("Le dimos todos los sticks a la golosa del CPU\n");
+                log_info(logger, "Le dimos todos los sticks a la golosa del CPU\n");
 
                 break;
              }
@@ -2161,7 +2161,7 @@ void *atender_cliente_memory(void *arg)
 
             pthread_mutex_unlock(&mutex_contextos);
 
-            printf("## PID: %u - Proceso Finalizado\n", pid);
+            log_info(logger, "## PID: %u - Proceso Finalizado\n", pid);
 
             int32_t ok = 0;
             send(fd, &ok, sizeof(int32_t), 0);
@@ -2169,7 +2169,7 @@ void *atender_cliente_memory(void *arg)
         }
 
         default:
-            printf("## Operacion desconocida recibida: %d\n", operacion);
+            log_info(logger, "## Operacion desconocida recibida: %d\n", operacion);
             break;
         }
     }
@@ -2207,7 +2207,7 @@ void notificar_bsod_y_morir(t_memory_stick* stick) {
     }
 
     log_error(logger, "## Blue Screen of Death - Kernel Memory finalizando");
-    printf("*** BSOD: Memory Stick desconectado. Kernel Memory finalizando. ***\n");
+    log_info(logger, "*** BSOD: Memory Stick desconectado. Kernel Memory finalizando. ***\n");
 
     log_destroy(logger);
     exit(EXIT_FAILURE);
@@ -2259,7 +2259,7 @@ if (logger == NULL) {
 
     if (fd_escucha == -1)
     {
-        printf("Error iniciando servidor\n");
+        log_info(logger, "Error iniciando servidor\n");
         return EXIT_FAILURE;
     }
 log_info(logger, "Kernel Memory escuchando en puerto 4444");

@@ -105,7 +105,7 @@ void* escuchar_interrupciones(void* arg) {
         );
 
         if (recibidos <= 0) {
-            printf("Se perdio la conexion del canal de interrupcion\n");
+            log_info(logger, "Se perdio la conexion del canal de interrupcion\n");
             break;
         }
 
@@ -392,7 +392,7 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
             if (size == sizeof(uint8_t)) {
                 *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
                 if (strcmp(inst.opcode, "SET") == 0) {
-    printf("CPU: despues de SET %s = %u\n",
+    log_info(logger, "CPU: despues de SET %s = %u\n",
            inst.op1,
            *(uint8_t*)reg);
 }
@@ -743,7 +743,7 @@ int pedir_contexto(int fd_kernel_memory, uint32_t pid, t_cpu* cpu,
     recv(fd_kernel_memory, cantidad, sizeof(uint32_t), MSG_WAITALL);
 
     if (*cantidad > MAX_SEGMENTOS) {
-        printf(
+        log_info(logger, 
             "ERROR: Kernel Memory informo %u segmentos, "
             "supera el maximo soportado (%d). Truncando.\n",
             *cantidad, MAX_SEGMENTOS
@@ -769,9 +769,9 @@ int guardar_contexto(
     t_segmento* tabla,
     uint32_t cantidad) {
     int32_t operacion = OP_GUARDAR_CONTEXTO;
-    printf("CPU recibe AX=%u\n", cpu->AX);
-    printf("CPU: OP_GUARDAR_CONTEXTO = %d\n", OP_GUARDAR_CONTEXTO);
-    printf("CPU: enviando operacion = %d\n", operacion);
+    log_info(logger, "CPU recibe AX=%u\n", cpu->AX);
+    log_info(logger, "CPU: OP_GUARDAR_CONTEXTO = %d\n", OP_GUARDAR_CONTEXTO);
+    log_info(logger, "CPU: enviando operacion = %d\n", operacion);
 
     send(fd_kernel_memory, &operacion, sizeof(int32_t), 0);
     send(fd_kernel_memory, &pid, sizeof(uint32_t), 0);
@@ -835,10 +835,10 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
     uint32_t tam_max_segmento = 0;
 
     if (pedir_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, &cantidad_segmentos, &tam_max_segmento) == -1) {
-        printf("Error al obtener contexto del PID %u\n", pid);
+        log_info(logger, "Error al obtener contexto del PID %u\n", pid);
         retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_CONTEXTO);
 
-        printf("CPU: recibe -> PID=%u AX=%u PC=%u\n",
+        log_info(logger, "CPU: recibe -> PID=%u AX=%u PC=%u\n",
        pid, cpu.AX, cpu.PC);
         return;
     }
@@ -861,7 +861,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         memset(linea, 0, MAX_LINE);
 
         if (fetch_instruccion(fd_kernel_memory, pid, cpu.PC, linea) == -1) {
-            printf("Error al obtener instruccion de Kernel Memory\n");
+            log_info(logger, "Error al obtener instruccion de Kernel Memory\n");
             
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_ERROR_FETCH);
@@ -915,7 +915,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         if (resultado == 99) {
             // SEG_FAULT: se trata como fin anormal del proceso.
             log_error(logger,"PID %u finalizado por SEGMENTATION FAULT",pid);
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            log_info(logger, "CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
             
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
             retornar_al_scheduler(fd_scheduler, pid, MOTIVO_SEG_FAULT);
@@ -925,7 +925,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         if (resultado == 2) {
              cpu.PC++;
             log_info(logger,"PID %u ejecuta %s y pasa a BLOCK",pid,inst.opcode);
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            log_info(logger, "CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
            
             guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
 
@@ -984,7 +984,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
         );
     }
 
-    printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+    log_info(logger, "CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
     guardar_contexto(fd_kernel_memory, pid, &cpu, tabla_segmentos, cantidad_segmentos);
     retornar_al_scheduler(fd_scheduler, pid, MOTIVO_MEM_ALLOC);
@@ -1003,7 +1003,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
 
             int32_t estado;
             recv(fd_kernel_memory, &estado, sizeof(int32_t), MSG_WAITALL);
-            printf("CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
+            log_info(logger, "CPU: Guardando contexto PID=%u PC=%u\n", pid, cpu.PC);
 
             for (uint32_t i = 0; i < cantidad_segmentos; i++)
             {
@@ -1236,7 +1236,7 @@ int obtener_memory_sticks(
         sticks_cpu[i].fd = creaConex(IP_STICK, puerto_str);
 
         if (sticks_cpu[i].fd == -1) {
-            printf("No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);
+            log_info(logger, "No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);
             return -1;
         }
 
@@ -1260,12 +1260,12 @@ int main(int argc, char* argv[]) {
     signal(SIGPIPE, SIG_IGN);
     saludar("cpu");
     if (argc < 3) {
-        printf("Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
+        log_info(logger, "Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
         return EXIT_FAILURE;
     }
     t_config *config = config_create(argv[1]);
     if (config == NULL) {
-        printf("No pude abrir %s\n", argv[1]);
+        log_info(logger, "No pude abrir %s\n", argv[1]);
         return EXIT_FAILURE;
     }
 
@@ -1284,7 +1284,7 @@ if(logger == NULL){
 }
 
 log_info(logger, "CPU iniciada");
-printf("LOG_LEVEL = %s\n", log_level);
+log_info(logger, "LOG_LEVEL = %s\n", log_level);
 
     interrupcion_init();
 
@@ -1330,7 +1330,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     log_info(logger, "Conectado a Kernel Memory");
 
     if (obtener_memory_sticks(fd_kernel_memory, id_cpu) == -1) {
-    printf("No pude obtener/conectar Memory Sticks\n");
+    log_info(logger, "No pude obtener/conectar Memory Sticks\n");
     close(fd_scheduler);
     close(fd_kernel_memory);
     config_destroy(config);
@@ -1348,7 +1348,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     );
 
    if (fd_interrupt == -1) {
-        printf("No pude conectar canal de interrupcion\n");
+        log_info(logger, "No pude conectar canal de interrupcion\n");
         close(fd_scheduler);
         close(fd_kernel_memory);
         for (uint32_t i = 0; i < cantidad_sticks_cpu; i++) close(sticks_cpu[i].fd);
@@ -1360,7 +1360,7 @@ printf("LOG_LEVEL = %s\n", log_level);
     // interrupcion mandar el desalojo cuando corresponda a esta CPU.
     send(fd_interrupt, &id_cpu, sizeof(uint32_t), 0);
 
-    printf("CPU %u conectada a canal de interrupcion\n", id_cpu);
+    log_info(logger, "CPU %u conectada a canal de interrupcion\n", id_cpu);
 
     t_arg_hilo_interrupt* arg_hilo = malloc(sizeof(t_arg_hilo_interrupt));
     arg_hilo->fd_interrupt = fd_interrupt;
@@ -1382,7 +1382,7 @@ printf("LOG_LEVEL = %s\n", log_level);
         );
 
         if (recibidos <= 0) {
-            printf("Scheduler desconectado\n");
+            log_info(logger, "Scheduler desconectado\n");
             break;
         }
 
