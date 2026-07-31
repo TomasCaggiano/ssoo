@@ -1,6 +1,5 @@
 #include "codIO.h"
-#include "protocolIO.h"
-
+#include <utils/connect.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -8,6 +7,7 @@
 #include <sys/socket.h>
 #include <commons/log.h>
 
+#include "protocolIO.h" 
 #include "sleep_io.h"
 #include "stdin_io.h"
 #include "stdout_io.h"
@@ -18,12 +18,8 @@ void iniciar_io(int socket_kernel, tipo_io tipo, t_log* logger) {
 
         op_code codigo;
 
-        recv(
-            socket_kernel,
-            &codigo,
-            sizeof(op_code),
-            MSG_WAITALL
-        );
+        int r = recv(socket_kernel, &codigo, sizeof(op_code), MSG_WAITALL);
+        if (r <= 0) break; // Scheduler se desconecto
 
         switch(codigo) {
 
