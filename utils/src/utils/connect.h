@@ -38,7 +38,9 @@ typedef enum {
     OP_MUTEX_UNLOCK = 19,
     OP_INIT_PROC    = 20,
     OP_INICIO_COMPACTACION = 21,  
-    OP_FIN_COMPACTACION    = 22 
+    OP_FIN_COMPACTACION    = 22,
+    OP_BSOD                = 23,
+    OP_MEMORIA_LIBERADA    = 24
 } t_operacion;
 
 

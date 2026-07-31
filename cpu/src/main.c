@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
-
+#include <signal.h>
 #include "protocolo_cpu.h"
 #include <commons/log.h>
 #define PUERTO_KERNEL_MEMORY "4444"
@@ -407,7 +407,7 @@ int ejecutar(uint32_t pid, t_cpu* cpu, t_instruccion inst,
             if (size == sizeof(uint8_t)) {
                 *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
                 if (strcmp(inst.opcode, "SET") == 0) {
-    printf("CPU: despues de SET %s = %u\n",
+    log_info(logger, "CPU: despues de SET %s = %u\n",
            inst.op1,
            *(uint8_t*)reg);
 }
@@ -1250,14 +1250,15 @@ int obtener_memory_sticks(
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     saludar("cpu");
     if (argc < 3) {
-        printf("Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
+        log_info(logger, "Uso: %s [Archivo Config] [Identificador]\n", argv[0]);
         return EXIT_FAILURE;
     }
     t_config *config = config_create(argv[1]);
     if (config == NULL) {
-        printf("No pude abrir %s\n", argv[1]);
+        log_info(logger, "No pude abrir %s\n", argv[1]);
         return EXIT_FAILURE;
     }
 
@@ -1278,7 +1279,7 @@ log_info(logger, "CPU iniciada");
     uint32_t id_cpu = 1;
 
     if (argc >= 2) {
-        uint32_t id_cpu = atoi(argv[2]);
+        id_cpu = atoi(argv[2]);
     }
 
     int fd_scheduler = creaConex(

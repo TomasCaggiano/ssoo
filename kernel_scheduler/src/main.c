@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <sys/socket.h>
-
+#include <time.h>
 #include <commons/collections/queue.h>
 #include <commons/collections/list.h>
 #include <commons/config.h>
@@ -96,7 +96,8 @@ typedef struct {
     int cpu_asignada;  // id de la CPU que lo esta ejecutando (valido solo en EXEC)
         uint32_t stdin_direccion_fisica;  
     uint32_t stdin_cantidad;
-    uint32_t quantum_gen;          
+    uint32_t quantum_gen;
+    time_t hora_suspension;          
 } t_pcb;
 
 t_pcb* buscar_en_block(uint32_t pid);
@@ -109,7 +110,7 @@ t_pcb* exec_actual = NULL;
 pthread_mutex_t mutex_exec;
  
 t_queue* cola_new;
-t_queue* cola_ready_suspendido;
+t_list* cola_ready_suspendido;
 t_queue* cola_block_suspendido;
 t_queue* cola_exit;
 t_queue** colas_prioridad; // array de tamanio cantidad_colas
@@ -174,7 +175,8 @@ uint32_t id_cpu_conectada;
 // ==========================
 // LECTURA DE CONFIG
 // ==========================
-
+void manejar_bsod(void);
+t_pcb* sacar_mejor_candidato_ready_suspendido(void);
 t_algoritmo_global parsear_algoritmo_global(char* str) {
     if (strcmp(str, "FIFO") == 0) return ALGO_FIFO;
     if (strcmp(str, "RR") == 0) return ALGO_RR;
@@ -255,7 +257,7 @@ void cargar_config(char* ruta) {
     t_config* config = config_create(ruta);
 
     if (config == NULL) {
-        printf("ADVERTENCIA: no se pudo abrir %s, uso valores por defecto (FIFO, 1 cola)\n", RUTA_CONFIG);
+        log_info(logger, "ADVERTENCIA: no se pudo abrir %s, uso valores por defecto (FIFO, 1 cola)\n", RUTA_CONFIG);
         algoritmo_global = ALGO_FIFO;
         cantidad_colas = 1;
         algoritmo_por_cola = malloc(sizeof(t_algoritmo_cola));
@@ -358,10 +360,9 @@ t_pcb* buscar_en_block(uint32_t pid) {
 // INIT DE ESTRUCTURAS
 // ==========================
 void iniciar_colas() {
-
+    cola_ready_suspendido = list_create();
     cola_new = queue_create();
     cola_exit = queue_create();
-    cola_ready_suspendido = queue_create();
     cola_block_suspendido = queue_create();
 
     colas_prioridad = malloc(sizeof(t_queue*) * cantidad_colas);
@@ -578,11 +579,12 @@ void pasar_a_ready_suspendido(t_pcb* pcb)
 {
     t_estado anterior = pcb->estado;
     pcb->estado = READY_SUSPENDED;
+    pcb->hora_suspension = time(NULL);   // NUEVO
 
      log_info(logger, "## (%u) Pasa del estado %s al estado READY_SUSPENDED", pcb->pid, nombre_estado(anterior));
 
     pthread_mutex_lock(&mutex_ready_suspendido);
-    queue_push(cola_ready_suspendido, pcb);
+    list_add(cola_ready_suspendido, pcb);   // antes: queue_push
     pthread_mutex_unlock(&mutex_ready_suspendido);
 
     sem_post(&sem_ready_suspendido);
@@ -600,7 +602,7 @@ void pasar_a_block_suspendido(t_pcb* pcb)
     queue_push(cola_block_suspendido, pcb);
     pthread_mutex_unlock(&mutex_block_suspendido);
 
-    printf("PID %u -> BLOCKED_SUSPENDED\n", pcb->pid);
+    log_info(logger, "PID %u -> BLOCKED_SUSPENDED\n", pcb->pid);
 }
 
 int avisar_finalizacion_proceso(uint32_t pid)
@@ -760,7 +762,7 @@ void* vigilar_suspension(void* arg)
 
     list_remove_element(lista_blocked, a->pcb);
 
-    printf("[SUSPENSION] Suspendiendo PID %u\n", a->pcb->pid);
+    log_info(logger, "[SUSPENSION] Suspendiendo PID %u\n", a->pcb->pid);
 
     suspender_en_memory(a->pcb->pid);
 
@@ -786,7 +788,7 @@ nombre_estado(anterior));
     list_add(lista_blocked, pcb);
     pthread_mutex_unlock(&mutex_blocked);
 
-    printf("PID %u -> BLOCK\n", pcb->pid);
+    log_info(logger, "PID %u -> BLOCK\n", pcb->pid);
 
     t_arg_suspension* arg = malloc(sizeof(t_arg_suspension));
     arg->pcb = pcb;
@@ -946,7 +948,7 @@ void escribir_stdin_en_memoria(uint32_t pid, uint32_t direccion, uint32_t tamani
     pthread_mutex_unlock(&mutex_fd_memory);
 
     if (estado != 0) {
-        printf("## Error escribiendo STDIN de PID %u en memoria\n", pid);
+        log_info(logger, "## Error escribiendo STDIN de PID %u en memoria\n", pid);
     }
 }
 
@@ -1129,9 +1131,9 @@ void* escuchar_cpu(void* arg) {
                     m->pid_duenio = -1;
                     m->cola_espera = list_create();
                     list_add(mutexes_sistema, m);
-                    printf("[MUTEX] Creado mutex '%s'\n", sol.nombre);
+                    log_info(logger, "[MUTEX] Creado mutex '%s'\n", sol.nombre);
                 } else {
-                    printf("[MUTEX] Mutex '%s' ya existe, ignorando\n",
+                    log_info(logger, "[MUTEX] Mutex '%s' ya existe, ignorando\n",
                            sol.nombre);
                 }
 
@@ -1158,7 +1160,7 @@ void* escuchar_cpu(void* arg) {
                 pthread_mutex_unlock(&mutex_mutexes_sistema);
 
                 if (m == NULL) {
-                    printf("[MUTEX] ERROR: LOCK sobre mutex inexistente '%s'\n",
+                    log_info(logger, "[MUTEX] ERROR: LOCK sobre mutex inexistente '%s'\n",
                            sol.nombre);
                     // Tratamos como si fuera libre para no trabar la CPU
                     int32_t bloqueado = 0;
@@ -1195,7 +1197,7 @@ void* escuchar_cpu(void* arg) {
 
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
-                    printf("[MUTEX] PID %u bloqueado esperando '%s' (dueño: PID %d)\n",
+                    log_info(logger, "[MUTEX] PID %u bloqueado esperando '%s' (dueño: PID %d)\n",
                            pcb->pid, sol.nombre, m->pid_duenio);
 
                     pasar_a_block(pcb);
@@ -1238,7 +1240,7 @@ void* escuchar_cpu(void* arg) {
 
                 if (m == NULL || m->pid_duenio != (int) pcb->pid) {
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
-                    printf("[MUTEX] ERROR: UNLOCK invalido sobre '%s' por PID %u\n",
+                    log_info(logger, "[MUTEX] ERROR: UNLOCK invalido sobre '%s' por PID %u\n",
                            sol.nombre, pcb->pid);
                     int32_t ok = 0;
                     send(fd_cpu, &ok, sizeof(int32_t), 0);
@@ -1314,7 +1316,7 @@ void* escuchar_cpu(void* arg) {
     }
 
             default:
-                printf("ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
+                log_info(logger, "ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
                 pasar_a_exit(pcb, "DESCONOCIDO");
                 sem_post(&sem_cpu_libre);
                 break;
@@ -1347,12 +1349,12 @@ void* escuchar_io_individual(void* arg) {
         int ok;
 
         if (recv(fd, &pid, sizeof(int), MSG_WAITALL) <= 0) {
-            printf("Modulo IO (%s) desconectado\n", nombre);
+            log_info(logger, "Modulo IO (%s) desconectado\n", nombre);
             break;
         }
 
         if (recv(fd, &ok, sizeof(int), MSG_WAITALL) <= 0) {
-            printf("Modulo IO (%s) desconectado a mitad de mensaje\n", nombre);
+            log_info(logger, "Modulo IO (%s) desconectado a mitad de mensaje\n", nombre);
             break;
         }
 
@@ -1419,25 +1421,25 @@ void esperar_io() {
     int32_t handshake;
     int32_t ok = 0;
 
-    printf("Esperando IO STDIN...\n");
+    log_info(logger, "Esperando IO STDIN...\n");
     fd_io_stdin = accept(fd_escucha_io, NULL, NULL);
-    printf("STDIN conectado\n");
+    log_info(logger, "STDIN conectado\n");
     recv(fd_io_stdin, &handshake, sizeof(int32_t), MSG_WAITALL);
     send(fd_io_stdin, &ok, sizeof(int32_t), 0);
 
-    printf("Esperando IO STDOUT...\n");
+    log_info(logger, "Esperando IO STDOUT...\n");
     fd_io_stdout = accept(fd_escucha_io, NULL, NULL);
-    printf("STDOUT conectado\n");
+    log_info(logger, "STDOUT conectado\n");
     recv(fd_io_stdout, &handshake, sizeof(int32_t), MSG_WAITALL);
     send(fd_io_stdout, &ok, sizeof(int32_t), 0);
 
-    printf("Esperando IO SLEEP...\n");
+    log_info(logger, "Esperando IO SLEEP...\n");
     fd_io_sleep = accept(fd_escucha_io, NULL, NULL);
-    printf("SLEEP conectado\n");
+    log_info(logger, "SLEEP conectado\n");
     recv(fd_io_sleep, &handshake, sizeof(int32_t), MSG_WAITALL);
     send(fd_io_sleep, &ok, sizeof(int32_t), 0);
 
-    printf("Todos los IO conectados\n");
+    log_info(logger, "Todos los IO conectados\n");
 
     lanzar_hilos_io();
 }
@@ -1450,13 +1452,13 @@ void esperar_io() {
 // arranque, ya que la CPU se conecta a este puerto en su propio main().
 void esperar_interrupt_cpu() {
 
-    printf("Esperando canal de interrupcion de la CPU...\n");
+    log_info(logger, "Esperando canal de interrupcion de la CPU...\n");
 
     fd_interrupt_cpu = accept(fd_escucha_interrupt, NULL, NULL);
 
     recv(fd_interrupt_cpu, &id_cpu_conectada, sizeof(uint32_t), MSG_WAITALL);
 
-    printf("Canal de interrupcion conectado (CPU id=%u)\n", id_cpu_conectada);
+    log_info(logger, "Canal de interrupcion conectado (CPU id=%u)\n", id_cpu_conectada);
 }
 
 // ==========================
@@ -1474,7 +1476,7 @@ void* planificador_largo(void* arg) {
 
         if (pcb != NULL) {
 
-            printf("[LARGO PLAZO] PID %u: NEW -> READY\n", pcb->pid);
+            log_info(logger, "[LARGO PLAZO] PID %u: NEW -> READY\n", pcb->pid);
 
             // Avisamos a Kernel Memory ANTES de pasarlo a READY: si la CPU
             // llega a pedir contexto/fetch antes de que el proceso exista
@@ -1495,13 +1497,13 @@ void* planificador_corto(void* arg) {
 
     while (1) {
 
-        printf("PLANIFICADOR_CORTO: esperando...\n");
+        log_info(logger, "PLANIFICADOR_CORTO: esperando...\n");
         fflush(stdout);
 
         sem_wait(&sem_ready);
         sem_wait(&sem_cpu_libre);
 
-        printf("PLANIFICADOR_CORTO: despertó\n");
+        log_info(logger, "PLANIFICADOR_CORTO: despertó\n");
         fflush(stdout);
 
         t_pcb* pcb = sacar_de_ready();
@@ -1527,18 +1529,21 @@ void* planificador_corto(void* arg) {
 
 void* planificador_mediano(void* arg)
 {
-    while(1)
+    while (1)
     {
         sem_wait(&sem_ready_suspendido);
 
-        pthread_mutex_lock(&mutex_ready_suspendido);
-        t_pcb* pcb = queue_pop(cola_ready_suspendido);
-        pthread_mutex_unlock(&mutex_ready_suspendido);
+        while (1)
+        {
+            t_pcb* pcb = sacar_mejor_candidato_ready_suspendido();
+            if (pcb == NULL) break;   // no quedan suspendidos
 
-        if(pcb == NULL)
-            continue;
+            int resultado = dessuspender_en_memory(pcb->pid);
 
-        int resultado = dessuspender_en_memory(pcb->pid);
+            if (resultado == 0) {
+                pasar_a_ready(pcb);
+                continue;   // probamos si entra otro más
+            }
 
         if (resultado == 0) {
             pasar_a_ready(pcb);
@@ -1552,8 +1557,10 @@ void* planificador_mediano(void* arg)
 
             pcb->estado = READY_SUSPENDED;
             pthread_mutex_lock(&mutex_ready_suspendido);
-            queue_push(cola_ready_suspendido, pcb);
+            list_add(cola_ready_suspendido, pcb);
             pthread_mutex_unlock(&mutex_ready_suspendido);
+
+            break;   // el que sigue en prioridad/antigüedad probablemente tampoco entra
         }
     }
 
@@ -1565,7 +1572,7 @@ void* escuchar_memory(void* arg) {
 
     while (1) {
         if (recv(fd_memory, &evento, sizeof(int32_t), MSG_WAITALL) <= 0) {
-            printf("Kernel Memory desconectado\n");
+            log_info(logger, "Kernel Memory desconectado\n");
             break;
         }
 
@@ -1604,12 +1611,82 @@ void* escuchar_memory(void* arg) {
 
     return NULL;
 }*/
+void finalizar_pcb_por_bsod(t_pcb* pcb) {
+    if (pcb == NULL) return;
+    log_info(logger,
+        "## (%u) finalizó su ejecución con motivo de %s",
+        pcb->pid, "BSOD");
+    free(pcb);
+}
+
+void manejar_bsod(void) {
+
+    log_error(logger, "## Blue Screen of Death - Memoria corrupta, finalizando todos los Procesos");
+
+    // EXEC
+    pthread_mutex_lock(&mutex_exec);
+    if (exec_actual != NULL) {
+        finalizar_pcb_por_bsod(exec_actual);
+        exec_actual = NULL;
+    }
+    pthread_mutex_unlock(&mutex_exec);
+
+    // NEW
+    pthread_mutex_lock(&mutex_new);
+    while (!queue_is_empty(cola_new)) {
+        finalizar_pcb_por_bsod(queue_pop(cola_new));
+    }
+    pthread_mutex_unlock(&mutex_new);
+
+    // READY (todas las colas de prioridad)
+    pthread_mutex_lock(&mutex_ready);
+    for (int i = 0; i < cantidad_colas; i++) {
+        while (!queue_is_empty(colas_prioridad[i])) {
+            finalizar_pcb_por_bsod(queue_pop(colas_prioridad[i]));
+        }
+    }
+    pthread_mutex_unlock(&mutex_ready);
+
+    // BLOCK
+    pthread_mutex_lock(&mutex_blocked);
+    while (list_size(lista_blocked) > 0) {
+        finalizar_pcb_por_bsod(list_remove(lista_blocked, 0));
+    }
+    pthread_mutex_unlock(&mutex_blocked);
+
+    // BLOCKED_SUSPENDED
+    pthread_mutex_lock(&mutex_block_suspendido);
+    while (!queue_is_empty(cola_block_suspendido)) {
+        finalizar_pcb_por_bsod(queue_pop(cola_block_suspendido));
+    }
+    pthread_mutex_unlock(&mutex_block_suspendido);
+
+    // READY_SUSPENDED
+    pthread_mutex_lock(&mutex_ready_suspendido);
+    while (list_size(cola_ready_suspendido) > 0) {
+        finalizar_pcb_por_bsod(list_remove(cola_ready_suspendido, 0));
+    }
+    pthread_mutex_unlock(&mutex_ready_suspendido);
+
+    // EXIT (los que ya habían terminado antes del BSOD, liberar igual)
+    pthread_mutex_lock(&mutex_exit);
+    while (!queue_is_empty(cola_exit)) {
+        free(queue_pop(cola_exit));
+    }
+    pthread_mutex_unlock(&mutex_exit);
+
+    log_error(logger, "## Kernel Scheduler finalizando por BSOD");
+    printf("*** BSOD: Kernel Memory desconectado/memoria corrupta. Kernel Scheduler finalizando. ***\n");
+
+    log_destroy(logger);
+    exit(EXIT_FAILURE);
+}
 void* escuchar_eventos_memory(void* arg) {
     int32_t evento;
 
     while (1) {
         if (recv(fd_memory_compactacion, &evento, sizeof(int32_t), MSG_WAITALL) <= 0) {
-            printf("Se perdio el canal de eventos de Kernel Memory\n");
+            log_info(logger, "Se perdio el canal de eventos de Kernel Memory\n");
             break;
         }
 
@@ -1627,9 +1704,42 @@ void* escuchar_eventos_memory(void* arg) {
 
             log_info(logger, "## Fin de compactación");
         }
+        else if (evento == OP_MEMORIA_LIBERADA) {
+    // Dispara el reintento de desuspensión: llegó de Kernel Memory,
+    // no de "alguien entró a SUSP.READY".
+    sem_post(&sem_ready_suspendido);
+}else if (evento == OP_BSOD) {
+    manejar_bsod();   // termina el proceso adentro, no hay return normal
+}
     }
 
     return NULL;
+}
+t_pcb* sacar_mejor_candidato_ready_suspendido(void)
+{
+    pthread_mutex_lock(&mutex_ready_suspendido);
+
+    t_pcb* mejor = NULL;
+    int tamanio = list_size(cola_ready_suspendido);
+
+    for (int i = 0; i < tamanio; i++) {
+        t_pcb* actual = list_get(cola_ready_suspendido, i);
+
+        if (mejor == NULL
+            || actual->prioridad < mejor->prioridad
+            || (actual->prioridad == mejor->prioridad
+                && actual->hora_suspension < mejor->hora_suspension)) {
+            mejor = actual;
+        }
+    }
+
+    if (mejor != NULL) {
+        list_remove_element(cola_ready_suspendido, mejor);
+    }
+
+    pthread_mutex_unlock(&mutex_ready_suspendido);
+
+    return mejor;
 }
 // ==========================
 // MAIN

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <signal.h>
 #include <commons/log.h>
 #define PUERTO_KERNEL_MEMORY "4444"
 
@@ -182,32 +183,34 @@ void* atender_kernel_memory(void* arg) {
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     saludar("memory_stick");
 
     if (argc < 3) {
-    printf("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
-    return EXIT_FAILURE;
-}
+        printf("Uso: %s <Archivo Config> <Tamaño>\n", argv[0]);
+        return EXIT_FAILURE;
+    }
 
-char* archivo_config = argv[1];
+    char* archivo_config = argv[1];
 
-t_memory_stick stick;
-t_config* config = config_create(archivo_config);
+    t_memory_stick stick;
+    t_config* config = config_create(archivo_config);
 
-if (config == NULL) {
-    printf("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
-    return EXIT_FAILURE;
-}
+    if (config == NULL) {
+        printf("No se pudo abrir el archivo de configuración: %s\n", archivo_config);
+        return EXIT_FAILURE;
+    }
 
-char* log_level = config_get_string_value(config, "LOG_LEVEL");
-int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
-t_log* logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level_from_string(log_level));
+    char* log_level = config_get_string_value(config, "LOG_LEVEL");
+    int memory_delay = config_get_int_value(config, "MEMORY_DELAY");
+    t_log* logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level_from_string(log_level));
 
-if (logger == NULL) {
-    printf("No se pudo crear el logger\n");
-    config_destroy(config);
-    return EXIT_FAILURE;
-}
+    if (logger == NULL) {
+        printf("No se pudo crear el logger\n");
+        config_destroy(config);
+        return EXIT_FAILURE;
+    }
+
 log_info(logger, "LOG_LEVEL: %s", log_level);
 log_info(logger, "MEMORY_DELAY: %d", memory_delay);
 
