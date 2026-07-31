@@ -252,7 +252,7 @@ pthread_mutex_init(&stick.mutex, NULL);
 
     log_info(logger, "## Conectado a Kernel Memory");
 
-uint32_t puerto_asignado;
+    uint32_t puerto_asignado;
 
 if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0) {
     log_error(logger, "No se recibió puerto asignado por Kernel Memory");
@@ -262,31 +262,39 @@ if (recv(fd_kernel_memory, &puerto_asignado, sizeof(uint32_t), MSG_WAITALL) <= 0
 }
 
 log_info(logger, "Memory Stick: puerto asignado = %u", puerto_asignado);
-log_info(logger, "## Conectado a Kernel Memory");
-    // A partir de aca, Kernel Memory puede mandarnos OP_LEER_MEMORIA /
-    // OP_ESCRIBIR_MEMORIA por este mismo fd en cualquier momento
-    // (compactacion, reenvio de STDIN/STDOUT). Sin este hilo, esos
-    // pedidos quedan sin respuesta para siempre y Kernel Memory se
-    // cuelga esperando.
-    t_cliente_stick* cliente_km = malloc(sizeof(t_cliente_stick));
-    cliente_km->fd = fd_kernel_memory;
-    cliente_km->stick = &stick;
-    cliente_km->logger = logger;
 
-    pthread_t hilo_km;
-    pthread_create(&hilo_km, NULL, atender_kernel_memory, cliente_km);
-    pthread_detach(hilo_km);
-    char puerto_str[16];
-    sprintf(puerto_str, "%u", puerto_asignado);
+// Arrancamos a escuchar LO ANTES POSIBLE, antes de cualquier otra
+// operacion (malloc, pthread_create, etc.) que pueda demorar el
+// bind/listen y ampliar la ventana de carrera con la CPU, que puede
+// llegar a pedirle a Kernel Memory la lista de sticks disponibles
+// (y por lo tanto intentar conectarse a este puerto) apenas Kernel
+// Memory nos asigno el puerto, incluso antes de que este mensaje nos
+// termine de llegar por la red.
+char puerto_str[16];
+sprintf(puerto_str, "%u", puerto_asignado);
 
 int fd_escucha = inicServ(puerto_str);
 
-    if (fd_escucha == -1) {
-        free(stick.memoria);
-        close(fd_kernel_memory);
-        return EXIT_FAILURE;
-    }
+if (fd_escucha == -1) {
+    log_error(logger, "No se pudo escuchar en el puerto asignado %u", puerto_asignado);
+    free(stick.memoria);
+    close(fd_kernel_memory);
+    return EXIT_FAILURE;
+}
 
+log_info(logger, "## Conectado a Kernel Memory - Escuchando en puerto %u", puerto_asignado);
+
+// Recien ahora, con el socket YA escuchando, lanzamos el hilo que
+// atiende los pedidos que Kernel Memory nos mande por el canal
+// existente (compactacion, reenvio de STDIN/STDOUT, etc.).
+t_cliente_stick* cliente_km = malloc(sizeof(t_cliente_stick));
+cliente_km->fd = fd_kernel_memory;
+cliente_km->stick = &stick;
+cliente_km->logger = logger;
+
+pthread_t hilo_km;
+pthread_create(&hilo_km, NULL, atender_kernel_memory, cliente_km);
+pthread_detach(hilo_km);
     while (1) {
         int fd_cliente = accept(fd_escucha, NULL, NULL);
 
