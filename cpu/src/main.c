@@ -1233,7 +1233,7 @@ int obtener_memory_sticks(
         char puerto_str[16];
         sprintf(puerto_str, "%u", sticks_cpu[i].puerto);
 
-        sticks_cpu[i].fd = creaConex(IP_STICK, puerto_str);
+        sticks_cpu[i].fd = conectar_stick_con_reintentos(IP_STICK, puerto_str, 10, 100); // hasta 1s
 
         if (sticks_cpu[i].fd == -1) {
             log_info(logger, "No pude conectar Memory Stick puerto %u\n", sticks_cpu[i].puerto);
@@ -1254,6 +1254,17 @@ int obtener_memory_sticks(
     }
 
     return 0;
+}
+
+int conectar_stick_con_reintentos(char* ip, char* puerto_str, int intentos, int espera_ms) {
+    for (int i = 0; i < intentos; i++) {
+        int fd = creaConex(ip, puerto_str);
+        if (fd != -1) {
+            return fd;
+        }
+        usleep(espera_ms * 1000);
+    }
+    return -1;
 }
 
 int main(int argc, char* argv[]) {
