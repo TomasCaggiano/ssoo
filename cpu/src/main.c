@@ -74,7 +74,7 @@ typedef struct {
 } t_estado_interrupcion;
 
 t_estado_interrupcion estado_interrupcion;
-
+int conectar_stick_con_reintentos(char* ip, char* puerto_str, int intentos, int espera_ms);
 void interrupcion_init(void) {
     pthread_mutex_init(&estado_interrupcion.mutex, NULL);
     estado_interrupcion.flag = 0;
