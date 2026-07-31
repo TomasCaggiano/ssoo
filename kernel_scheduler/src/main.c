@@ -228,7 +228,30 @@ int parsear_lista_algoritmos(char* raw, t_algoritmo_cola** out) {
     return cantidad;
 }
 
+// Variable global, junto a las otras de CONFIGURACION al principio del archivo
+char log_level_str[16] = "INFO";
+
+void leer_log_level(char* ruta) {
+    t_config* config = config_create(ruta);
+
+    if (config == NULL) {
+        // Sin config, nos quedamos con el default "INFO" ya seteado
+        // en log_level_str.
+        return;
+    }
+
+    if (config_has_property(config, "LOG_LEVEL")) {
+        strncpy(log_level_str, config_get_string_value(config, "LOG_LEVEL"),
+                sizeof(log_level_str) - 1);
+        log_level_str[sizeof(log_level_str) - 1] = '\0';
+    }
+
+    config_destroy(config);
+}
+
+
 void cargar_config(char* ruta) {
+
     t_config* config = config_create(ruta);
 
     if (config == NULL) {
@@ -241,6 +264,12 @@ void cargar_config(char* ruta) {
         desalojo_entre_colas = 0;
         suspension_timeout_ms = 35000;
         return;
+    }
+
+    if (config_has_property(config, "PLANIFICATION_ALGORITHM")) {
+        algoritmo_global = parsear_algoritmo_global(
+            config_get_string_value(config, "PLANIFICATION_ALGORITHM")
+        );
     }
 
     if (config_has_property(config, "PLANIFICATION_ALGORITHM")) {
@@ -267,7 +296,7 @@ void cargar_config(char* ruta) {
         cantidad_colas = parsear_lista_algoritmos(raw, &algoritmo_por_cola);
 
         if (cantidad_colas == 0) {
-            printf("ADVERTENCIA: QUEUES_ALGORITHMS vacio, uso 1 cola FIFO\n");
+            log_warning(logger, "ADVERTENCIA: QUEUES_ALGORITHMS vacio, uso 1 cola FIFO\n");
             cantidad_colas = 1;
             algoritmo_por_cola = malloc(sizeof(t_algoritmo_cola));
             algoritmo_por_cola[0] = ALGO_COLA_FIFO;
@@ -282,7 +311,7 @@ void cargar_config(char* ruta) {
     config_destroy(config);
 
     log_info(logger,
-        "## Config cargada: algoritmo=%s, cantidad_colas=%d, quantum=%dms, desalojo=%s, suspension_timeout=%dms\n",
+        "## Config cargada: algoritmo=%s, cantidad_colas=%d, quantum=%dms, desalojo=%s, suspension_timeout=%dms",
         algoritmo_global == ALGO_FIFO ? "FIFO" : (algoritmo_global == ALGO_RR ? "RR" : "CMN"),
         cantidad_colas,
         rr_quantum_ms,
@@ -358,7 +387,7 @@ void iniciar_mutexes() {
 }
 
 void destruir_sistema() {
-    printf("Cerrando Kernel Scheduler...\n");
+    log_info(logger, "Cerrando Kernel Scheduler...\n");
     exit(0);
 }
 
@@ -395,13 +424,6 @@ void mostrar_colas() {
     pthread_mutex_lock(&mutex_exit);
     exit_size = queue_size(cola_exit);
     pthread_mutex_unlock(&mutex_exit);
-
-    printf("\n");
-    printf(
-        "NEW: %d | READY: %d | BLOCK: %d | EXIT: %d\n",
-        new_size, ready_size, block_size, exit_size
-    );
-    printf("\n");
 }
 
 // ==========================
@@ -435,8 +457,6 @@ t_pcb* crear_pcb(uint32_t pid, const char* path) {
 // kernel_memory del otro lado).
 int avisar_proceso_creado(uint32_t pid, const char* path)
 {
-    printf("ENTRE A avisar_proceso_creado\n");
-
     int32_t operacion = OP_CREAR_PROCESO;
 
     char buffer_path[256];
@@ -449,26 +469,15 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
     send(fd_memory, &pid, sizeof(uint32_t), 0);
     send(fd_memory, buffer_path, sizeof(buffer_path), 0);
 
-    printf("TERMINE LOS SEND\n");
-
     int32_t estado;
-
-    printf("VOY A HACER RECV\n");
 
     recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
 
     pthread_mutex_unlock(&mutex_fd_memory);
 
-    printf("RECIBI %d\n", estado);
-
-    printf("SCHEDULER: respuesta de Memory = %d\n", estado);
-
-
-    printf("## PID %u: aviso de creacion enviado a Kernel Memory\n", pid);
-
     if (estado != 0)
     {
-        printf("ERROR: Kernel Memory no pudo crear el proceso %u\n", pid);
+        log_error(logger, "ERROR: Kernel Memory no pudo crear el proceso %u\n", pid);
         return -1;
     }
 
@@ -487,7 +496,7 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
 void enviar_interrupcion(uint32_t pid) {
 
     if (fd_interrupt_cpu == -1) {
-        printf("ADVERTENCIA: se quiso interrumpir PID %u pero no hay canal de interrupcion activo\n", pid);
+        log_warning(logger, "ADVERTENCIA: se quiso interrumpir PID %u pero no hay canal de interrupcion activo\n", pid);
         return;
     }
 
@@ -495,8 +504,6 @@ void enviar_interrupcion(uint32_t pid) {
     msg.pid = pid;
 
     send(fd_interrupt_cpu, &msg, sizeof(t_interrupcion), 0);
-
-    printf("[INTERRUPT] Enviada orden de desalojo para PID %u\n", pid);
 }
 
 // ==========================
@@ -569,7 +576,10 @@ void pasar_a_ready(t_pcb* pcb) {
 
 void pasar_a_ready_suspendido(t_pcb* pcb)
 {
+    t_estado anterior = pcb->estado;
     pcb->estado = READY_SUSPENDED;
+
+     log_info(logger, "## (%u) Pasa del estado %s al estado READY_SUSPENDED", pcb->pid, nombre_estado(anterior));
 
     pthread_mutex_lock(&mutex_ready_suspendido);
     queue_push(cola_ready_suspendido, pcb);
@@ -577,12 +587,14 @@ void pasar_a_ready_suspendido(t_pcb* pcb)
 
     sem_post(&sem_ready_suspendido);
 
-    printf("PID %u -> READY_SUSPENDED\n", pcb->pid);
 }
 
 void pasar_a_block_suspendido(t_pcb* pcb)
 {
+    t_estado anterior = pcb->estado;
     pcb->estado = BLOCKED_SUSPENDED;
+
+    log_info(logger, "## (%u) Pasa del estado %s al estado BLOCKED_SUSPENDED", pcb->pid, nombre_estado(anterior));
 
     pthread_mutex_lock(&mutex_block_suspendido);
     queue_push(cola_block_suspendido, pcb);
@@ -601,7 +613,6 @@ int avisar_finalizacion_proceso(uint32_t pid)
     int32_t estado;
     recv(fd_memory, &estado, sizeof(int32_t), MSG_WAITALL);
     pthread_mutex_unlock(&mutex_fd_memory);
-    printf("Scheduler: proceso %u finalizado en Memory\n", pid);
 
     return estado;
 }
@@ -610,25 +621,18 @@ int avisar_finalizacion_proceso(uint32_t pid)
 // EXIT
 // ==========================
 void pasar_a_exit(t_pcb* pcb, const char* motivo) {
-    log_info(logger,
-"## (%u) finalizó su ejecución con motivo de %s",
-pcb->pid, motivo);
+    log_info(logger, "## (%u) finalizó su ejecución con motivo de %s", pcb->pid, motivo);
     avisar_finalizacion_proceso(pcb->pid);
 
     t_estado anterior = pcb->estado;
 
-pcb->estado = EXIT_STATE;
+    pcb->estado = EXIT_STATE;
 
-log_info(logger,
-"## (%u) Pasa del estado %s al estado EXIT",
-pcb->pid,
-nombre_estado(anterior));
+    log_info(logger, "## (%u) Pasa del estado %s al estado EXIT", pcb->pid, nombre_estado(anterior));
 
     pthread_mutex_lock(&mutex_exit);
     queue_push(cola_exit, pcb);
     pthread_mutex_unlock(&mutex_exit);
-
-    printf("PID %u -> EXIT\n", pcb->pid);
 
     mostrar_colas();
 }
@@ -676,26 +680,15 @@ void enviar_a_cpu(t_pcb* pcb) {
 
 pcb->estado = EXEC;
 
-log_info(logger,
-"## (%u) Pasa del estado %s al estado EXEC",
-pcb->pid,
-nombre_estado(anterior));
+log_info(logger, "## (%u) Pasa del estado %s al estado EXEC", pcb->pid, nombre_estado(anterior));
     pcb->cpu_asignada = (int)id_cpu_conectada;
 
     pthread_mutex_lock(&mutex_exec);
     exec_actual = pcb;
     pthread_mutex_unlock(&mutex_exec);
 
-    printf("\n=============================\n");
-    printf("ENVIANDO A CPU\n");
-    printf("PID=%u\n", pcb->pid);
-    printf("PCB=%p\n", (void*)pcb);
-    printf("PRIORIDAD=%d\n", pcb->prioridad);
-    printf("=============================\n");
-
     int r = send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
 
-    printf("send() devolvio %d\n", r);
     fflush(stdout);
 }
 
@@ -965,16 +958,14 @@ void* escuchar_cpu(void* arg) {
 
     while (1) {
 
-        printf("ESCUCHAR_CPU: esperando retorno...\n");
         fflush(stdout);            
         t_cpu_return ret;
 
         if (recv(fd_cpu, &ret, sizeof(t_cpu_return), MSG_WAITALL) <= 0) {
-            printf("ERROR: se perdio la conexion con la CPU. Hilo escuchar_cpu finalizando.\n");
+            log_error(logger, "ERROR: se perdio la conexion con la CPU. Hilo escuchar_cpu finalizando.\n");
             break;
         }
 
-        printf("ESCUCHAR_CPU: retorno pid=%u motivo=%u\n", ret.pid, ret.motivo);
         fflush(stdout);
 
         t_pcb* pcb = NULL;
@@ -987,7 +978,7 @@ void* escuchar_cpu(void* arg) {
         pthread_mutex_unlock(&mutex_exec);
 
         if (pcb == NULL) {
-            printf("ADVERTENCIA: la CPU devolvio PID %u pero no coincide con exec_actual\n", ret.pid);
+            log_warning(logger, "ADVERTENCIA: la CPU devolvio PID %u pero no coincide con exec_actual\n", ret.pid);
             sem_post(&sem_cpu_libre);
             continue;
         }
@@ -995,6 +986,7 @@ void* escuchar_cpu(void* arg) {
         switch ((t_motivo_retorno) ret.motivo) {
 
             case MOTIVO_EXIT:
+                log_info(logger, "## (%u) - Solicitó syscall: EXIT", pcb->pid);
                 pasar_a_exit(pcb, "EXIT");
                 sem_post(&sem_cpu_libre);
                 break;
@@ -1015,87 +1007,99 @@ void* escuchar_cpu(void* arg) {
                 break;
 
             case MOTIVO_BLOCK_IO: {
-                // Justo despues de t_cpu_return con MOTIVO_BLOCK_IO, la CPU
-                // manda un t_solicitud_io (y, si es STDOUT, el buffer de
-                // datos a continuacion). Ver protocolo_cpu.h y ciclo_cpu en
-                // cpu/main.c.
-                t_solicitud_io solicitud;
-                recv(fd_cpu, &solicitud, sizeof(t_solicitud_io), MSG_WAITALL);
-                log_info(logger,
-"## (%u) - Solicitó syscall: IO",
-pcb->pid);
-                char* buffer_stdout = NULL;
-                if (solicitud.tipo == IO_TIPO_STDOUT && solicitud.tamanio_datos > 0) {
-                    buffer_stdout = malloc(solicitud.tamanio_datos);
-                    recv(fd_cpu, buffer_stdout, solicitud.tamanio_datos, MSG_WAITALL);
-                }
-                pthread_mutex_lock(&mutex_exec);
-exec_actual = NULL;
-pthread_mutex_unlock(&mutex_exec);
-                pasar_a_block(pcb);
+            // Justo despues de t_cpu_return con MOTIVO_BLOCK_IO, la CPU
+            // manda un t_solicitud_io (y, si es STDOUT, el buffer de
+            // datos a continuacion). Ver protocolo_cpu.h y ciclo_cpu en
+            // cpu/main.c.
+            t_solicitud_io solicitud;
+            recv(fd_cpu, &solicitud, sizeof(t_solicitud_io), MSG_WAITALL);
 
-                // Reenviamos al modulo IO correspondiente EXACTAMENTE lo
-                // que cada atender_* espera leer (ver stdin_io.c,
-                // stdout_io.c, sleep_io.c):
-                //   STDIN:  int pid, int cantidad
-                //   SLEEP:  int pid, int milisegundos
-                //   STDOUT: int pid, int size, <size bytes de buffer>
-                // El codigo de operacion (op_code) se manda primero,
-                // igual que antes, para que codIO.c (el dispatcher del
-                // lado IO) sepa cual atender_* invocar.
-                int pid_wire = (int) pcb->pid;
+            // Log obligatorio: el nombre de la syscall tiene que ser el real
+            // (STDIN/STDOUT/SLEEP), no un "IO" genérico. Por eso el log va
+            // DESPUES del recv de solicitud, una vez que ya sabemos el tipo.
+            const char* nombre_syscall_io =
+                solicitud.tipo == IO_TIPO_STDIN  ? "STDIN"  :
+                solicitud.tipo == IO_TIPO_STDOUT ? "STDOUT" : "SLEEP";
+            log_info(logger, "## (%u) - Solicitó syscall: %s", pcb->pid, nombre_syscall_io);
 
-                switch ((t_io_tipo) solicitud.tipo) {
-                    case IO_TIPO_STDIN: {
-                        op_code codigo = IO_STDIN_OP;
-                        int cantidad_wire = (int) solicitud.parametro_numerico;
-                        pcb->stdin_direccion_fisica = solicitud.direccion_fisica;
-                        pcb->stdin_cantidad = solicitud.parametro_numerico;
-                        send(fd_io_stdin, &codigo, sizeof(op_code), 0);
-                        send(fd_io_stdin, &pid_wire, sizeof(int), 0);
-                        send(fd_io_stdin, &cantidad_wire, sizeof(int), 0);
-                        break;
-                    }
-
-                    case IO_TIPO_SLEEP: {
-                        op_code codigo = IO_SLEEP_OP;
-                        int ms_wire = (int) solicitud.parametro_numerico;
-
-                        send(fd_io_sleep, &codigo, sizeof(op_code), 0);
-                        send(fd_io_sleep, &pid_wire, sizeof(int), 0);
-                        send(fd_io_sleep, &ms_wire, sizeof(int), 0);
-                        break;
-                    }
-
-                    case IO_TIPO_STDOUT:
-                    default: {
-                        op_code codigo = IO_STDOUT_OP;
-                        int size_wire = (int) solicitud.tamanio_datos;
-
-                        send(fd_io_stdout, &codigo, sizeof(op_code), 0);
-                        send(fd_io_stdout, &pid_wire, sizeof(int), 0);
-                        send(fd_io_stdout, &size_wire, sizeof(int), 0);
-
-                        if (buffer_stdout != NULL) {
-                            send(fd_io_stdout, buffer_stdout, solicitud.tamanio_datos, 0);
-                        }
-                        break;
-                    }
-                }
-
-                if (buffer_stdout != NULL) free(buffer_stdout);
-
-                printf("PID %u enviado a modulo IO (tipo=%u)\n", pcb->pid, solicitud.tipo);
-
-                sem_post(&sem_cpu_libre);
-                break;
+            char* buffer_stdout = NULL;
+            if (solicitud.tipo == IO_TIPO_STDOUT && solicitud.tamanio_datos > 0) {
+                buffer_stdout = malloc(solicitud.tamanio_datos);
+                recv(fd_cpu, buffer_stdout, solicitud.tamanio_datos, MSG_WAITALL);
             }
 
+            pthread_mutex_lock(&mutex_exec);
+            exec_actual = NULL;
+            pthread_mutex_unlock(&mutex_exec);
+
+            pasar_a_block(pcb);
+
+            // Reenviamos al modulo IO correspondiente EXACTAMENTE lo
+            // que cada atender_* espera leer (ver stdin_io.c,
+            // stdout_io.c, sleep_io.c):
+            //   STDIN:  int pid, int cantidad
+            //   SLEEP:  int pid, int milisegundos
+            //   STDOUT: int pid, int size, <size bytes de buffer>
+            // El codigo de operacion (op_code) se manda primero,
+            // igual que antes, para que codIO.c (el dispatcher del
+            // lado IO) sepa cual atender_* invocar.
+            int pid_wire = (int) pcb->pid;
+
+            switch ((t_io_tipo) solicitud.tipo) {
+                case IO_TIPO_STDIN: {
+                    op_code codigo = IO_STDIN_OP;
+                    int cantidad_wire = (int) solicitud.parametro_numerico;
+                    pcb->stdin_direccion_fisica = solicitud.direccion_fisica;
+                    pcb->stdin_cantidad = solicitud.parametro_numerico;
+                    send(fd_io_stdin, &codigo, sizeof(op_code), 0);
+                    send(fd_io_stdin, &pid_wire, sizeof(int), 0);
+                    send(fd_io_stdin, &cantidad_wire, sizeof(int), 0);
+                    break;
+                }
+
+                case IO_TIPO_SLEEP: {
+                    op_code codigo = IO_SLEEP_OP;
+                    int ms_wire = (int) solicitud.parametro_numerico;
+
+                    send(fd_io_sleep, &codigo, sizeof(op_code), 0);
+                    send(fd_io_sleep, &pid_wire, sizeof(int), 0);
+                    send(fd_io_sleep, &ms_wire, sizeof(int), 0);
+                    break;
+                }
+
+                case IO_TIPO_STDOUT:
+                default: {
+                    op_code codigo = IO_STDOUT_OP;
+                    int size_wire = (int) solicitud.tamanio_datos;
+
+                    send(fd_io_stdout, &codigo, sizeof(op_code), 0);
+                    send(fd_io_stdout, &pid_wire, sizeof(int), 0);
+                    send(fd_io_stdout, &size_wire, sizeof(int), 0);
+
+                    if (buffer_stdout != NULL) {
+                        send(fd_io_stdout, buffer_stdout, solicitud.tamanio_datos, 0);
+                    }
+                    break;
+                }
+            }
+
+            if (buffer_stdout != NULL) free(buffer_stdout);
+
+            sem_post(&sem_cpu_libre);
+            break;
+        }
+
             case MOTIVO_MEM_ALLOC:
+                log_info(logger, "## (%u) - Solicitó syscall: MEM_ALLOC", pcb->pid);
+                pasar_a_ready(pcb);
+                sem_post(&sem_cpu_libre);
+                break;
+
             case MOTIVO_MEM_FREE:
                 // La operacion de memoria ya fue resuelta por la CPU
                 // contra Kernel Memory antes de devolver el PID: el
                 // proceso simplemente vuelve a READY.
+                log_info(logger, "## (%u) - Solicitó syscall: MEM_FREE", pcb->pid);
                 pasar_a_ready(pcb);
                 sem_post(&sem_cpu_libre);
                 break;
@@ -1139,8 +1143,8 @@ pthread_mutex_unlock(&mutex_exec);
                 send(fd_cpu, &ok, sizeof(int32_t), 0);
                 send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
                 pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
+                exec_actual = pcb;
+                pthread_mutex_unlock(&mutex_exec);
                 // No liberamos sem_cpu_libre: la CPU sigue con el mismo proceso.
                 break;
             }
@@ -1148,9 +1152,7 @@ pthread_mutex_unlock(&mutex_exec);
             case MOTIVO_MUTEX_LOCK: {
                 t_solicitud_mutex sol;
                 recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
-                log_info(logger,
-"## (%u) - Solicitó syscall: MUTEX_LOCK",
-pcb->pid);
+                log_info(logger, "## (%u) - Solicitó syscall: MUTEX_LOCK", pcb->pid);
                 pthread_mutex_lock(&mutex_mutexes_sistema);
                 t_mutex_sistema* m = buscar_mutex(sol.nombre);
                 pthread_mutex_unlock(&mutex_mutexes_sistema);
@@ -1163,8 +1165,8 @@ pcb->pid);
                     send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
                     send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
                     pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
+                    exec_actual = pcb;
+                    pthread_mutex_unlock(&mutex_exec);
                     break;
                 }
 
@@ -1176,16 +1178,13 @@ pthread_mutex_unlock(&mutex_exec);
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
                     log_info(logger,"[MUTEX] PID %u tomo '%s'\n", pcb->pid, sol.nombre);
-                    log_info(logger,
-"## (%u) Toma el Mutex %s",
-pcb->pid,
-sol.nombre);
+                    log_info(logger, "## (%u) Toma el Mutex %s", pcb->pid, sol.nombre);
                     int32_t bloqueado = 0;
                     send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
                     send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
                     pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
+                    exec_actual = pcb;
+                    pthread_mutex_unlock(&mutex_exec);
                     // No liberamos sem_cpu_libre
                 } else {
                     // Mutex ocupado: el proceso se bloquea
@@ -1233,9 +1232,7 @@ pthread_mutex_unlock(&mutex_exec);
             case MOTIVO_MUTEX_UNLOCK: {
                 t_solicitud_mutex sol;
                 recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
-                    log_info(logger,
-"## (%u) - Solicitó syscall: MUTEX_UNLOCK",
-pcb->pid);
+                log_info(logger, "## (%u) - Solicitó syscall: MUTEX_UNLOCK", pcb->pid);
                 pthread_mutex_lock(&mutex_mutexes_sistema);
                 t_mutex_sistema* m = buscar_mutex(sol.nombre);
 
@@ -1261,8 +1258,7 @@ pcb->pid);
                     m->pid_duenio = (int) siguiente_duenio->pid;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
-                    printf("[MUTEX] PID %u libero '%s', lo toma PID %u\n",
-                           pcb->pid, sol.nombre, siguiente_duenio->pid);
+                   log_info(logger, "## (%u) Libera el Mutex %s", pcb->pid, sol.nombre);
 
                     // Sacar de blocked y pasar a ready
                     sacar_de_block(siguiente_duenio);
@@ -1272,10 +1268,7 @@ pcb->pid);
                     m->pid_duenio = -1;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
-                    log_info(logger,
-"## (%u) Libera el Mutex %s",
-pcb->pid,
-sol.nombre);
+                    log_info(logger, "## (%u) Libera el Mutex %s", pcb->pid, sol.nombre);
                 }
 
                 // El proceso que hizo UNLOCK sigue ejecutando
@@ -1283,24 +1276,23 @@ sol.nombre);
                 send(fd_cpu, &ok, sizeof(int32_t), 0);
                 send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
                 pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
+                exec_actual = pcb;
+                pthread_mutex_unlock(&mutex_exec);
                 // No liberamos sem_cpu_libre
                 break;
             }
 
          case MOTIVO_INIT_PROC: {
-    t_solicitud_init_proc sol;
-    recv(fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
+        t_solicitud_init_proc sol;
+        recv(fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
 
-    log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
-             pcb->pid, sol.path, sol.prioridad);
+        log_info(logger, "## (%u) - Solicitó syscall: INIT_PROC", pcb->pid);
 
-      static uint32_t proximo_pid_global = 100;
+        static uint32_t proximo_pid_global = 100;
         uint32_t nuevo_pid = proximo_pid_global++;
 
-       t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
-      hijo->prioridad = sol.prioridad;
+        t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
+        hijo->prioridad = sol.prioridad;
 
       pthread_mutex_lock(&mutex_new);
       queue_push(cola_new, hijo);      // ← primero encolar
@@ -1364,8 +1356,6 @@ void* escuchar_io_individual(void* arg) {
             break;
         }
 
-        log_info(logger, "## (%d) finalizó IO y pasa a READY", pid);
-
         t_pcb* pcb = buscar_en_block((uint32_t) pid);
         int estaba_suspendido = 0;
 
@@ -1377,6 +1367,8 @@ void* escuchar_io_individual(void* arg) {
         if (pcb == NULL) {
             continue; // no debería pasar; nada que hacer si no lo encontramos
         }
+
+        log_info(logger, "## (%d) finalizó IO y pasa a %s", pid, estaba_suspendido ? "SUSP. READY" : "READY");
 
         if (es_stdin) {
             char* buffer = malloc(pcb->stdin_cantidad);
@@ -1556,9 +1548,7 @@ void* planificador_mediano(void* arg)
             // eso terminaría en SEGFAULT porque sus segmentos no están
             // realmente en memoria. Lo devolvemos a la cola de
             // suspendidos para reintentar cuando haya espacio.
-            log_warning(logger,
-                "## (%u) No se pudo desuspender, permanece SUSPENDIDO",
-                pcb->pid);
+            log_warning(logger, "## (%u) No se pudo desuspender, permanece SUSPENDIDO", pcb->pid);
 
             pcb->estado = READY_SUSPENDED;
             pthread_mutex_lock(&mutex_ready_suspendido);
@@ -1647,32 +1637,38 @@ void* escuchar_eventos_memory(void* arg) {
 int main(int argc, char* argv[]) {
 
     saludar("kernel_scheduler");
-    logger = log_create("scheduler.log", "KERNEL_SCHEDULER", true, LOG_LEVEL_INFO);
 
-if(logger == NULL){
-    printf("No se pudo crear el logger\n");
-    return EXIT_FAILURE;
-}
-   if (argc < 3) {
+    if (argc < 3) {
         printf("Uso: %s [Archivo Config] [Path Proceso Inicial]\n", argv[0]);
         printf("Ejemplo: %s scheduler.config /home/utnso/pruebas/proceso0.psc\n", argv[0]);
         return EXIT_FAILURE;
     }
 
     char* path_config = argv[1];
-    //char* path_proceso_inicial = argv[2];
 
+    // 1) Leemos SOLO el LOG_LEVEL, sin loguear nada todavia (el logger
+    // no existe en este punto).
+    leer_log_level(path_config);
+
+    // 2) Ahora sí podemos crear el logger.
+    logger = log_create("scheduler.log", "KERNEL_SCHEDULER", true,
+                         log_level_from_string(log_level_str));
+
+    if (logger == NULL) {
+        printf("No se pudo crear el logger\n");
+        return EXIT_FAILURE;
+    }
+
+    // 3) Recien ahora, con el logger ya creado, cargamos el resto de
+    // la configuracion (esta función sí usa log_info/log_warning).
     cargar_config(path_config);
-    printf("Check config\n");
+
     iniciar_colas();
     iniciar_mutexes();
     iniciar_semaforos();
 
     fd_interrupt_cpu = -1;
 
-    //pthread_t hilo_memory;
-    //pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
-    //pthread_detach(hilo_memory);
     // ======================
     // SERVERS
     // ======================
@@ -1680,7 +1676,7 @@ if(logger == NULL){
     fd_escucha_cpu = inicServ("4446");
     fd_escucha_interrupt = inicServ(PUERTO_INTERRUPT);
     fd_escucha_compactacion = inicServ(PUERTO_COMPACTACION);
-    printf("Servidor listo\n");
+
     // ======================
     // MEMORY
     // ======================
@@ -1689,8 +1685,7 @@ if(logger == NULL){
     if (fd_memory != -1) {
         handC(fd_memory, MODULO_KERNELSCHEDULER);
         log_info(logger, "## Conectado a Kernel Memory");
-        // NUEVO: aceptar la conexión que Memory abre de vuelta
-        // para pedir compactaciones.
+
         fd_memory_compactacion = accept(fd_escucha_compactacion, NULL, NULL);
         log_info(logger, "## Canal de compactación con Kernel Memory establecido");
 
@@ -1698,21 +1693,16 @@ if(logger == NULL){
         pthread_create(&hilo_eventos_memory, NULL, escuchar_eventos_memory, NULL);
         pthread_detach(hilo_eventos_memory);
     } else {
-        printf("ERROR: no se pudo conectar a Kernel Memory. Abortando.\n");
+        log_error(logger, "No se pudo conectar a Kernel Memory. Abortando.");
         return EXIT_FAILURE;
     }
-
-
 
     esperar_io();
 
     // ======================
     // CPU
     // ======================
-    printf("Esperando CPU...\n");
-
     fd_cpu = accept(fd_escucha_cpu, NULL, NULL);
-
 
     int32_t handshake;
     recv(fd_cpu, &handshake, sizeof(int32_t), MSG_WAITALL);
@@ -1723,9 +1713,9 @@ if(logger == NULL){
     // El canal de interrupcion se conecta DESPUES del canal principal de
     // la CPU (mismo orden en que la CPU lo hace en su main()).
     esperar_interrupt_cpu();
-log_info(logger,
-         "## CPU %u Conectada",
-         id_cpu_conectada);
+
+    log_info(logger, "## CPU %u Conectada", id_cpu_conectada);
+
     // ======================
     // HILO CPU
     // ======================
@@ -1742,16 +1732,11 @@ log_info(logger,
 
     pthread_create(&hilo_lp, NULL, planificador_largo, NULL);
     pthread_create(&hilo_cp, NULL, planificador_corto, NULL);
-    pthread_create(&hilo_mp,NULL,planificador_mediano,NULL);
+    pthread_create(&hilo_mp, NULL, planificador_mediano, NULL);
 
     // ======================
     // PROCESOS DE PRUEBA
     // ======================
-    // NOTA: se les asigna un path de ejemplo; reemplazar por los paths
-    // reales de los pseudocodigos de prueba que uses. Antes esto no
-    // existia y el path quedaba sin inicializar -> Kernel Memory no
-    // tenia de donde leer el programa.
-    
     for (int i = 2; i < argc; i++) {
         t_pcb* pcb = crear_pcb(i - 2, argv[i]);
 
@@ -1765,6 +1750,7 @@ log_info(logger,
     while (1) {
         sleep(1);
     }
+
     log_destroy(logger);
     return 0;
 }

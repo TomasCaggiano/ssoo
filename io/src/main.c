@@ -34,9 +34,8 @@ int main(int argc, char* argv[]) {
 
     saludar("io");
 
-    // Leer LOG_LEVEL del config
     t_config* config = config_create(argv[1]);
-    t_log_level nivel = LOG_LEVEL_INFO; // default
+    t_log_level nivel = LOG_LEVEL_INFO;
 
     if (config != NULL && config_has_property(config, "LOG_LEVEL")) {
         char* lvl = config_get_string_value(config, "LOG_LEVEL");
@@ -48,14 +47,20 @@ int main(int argc, char* argv[]) {
 
     if (config != NULL) config_destroy(config);
 
-    // Crear logger: imprime en consola, con nivel leído del config
     logger = log_create("io.log", "io", true, nivel);
+
+    if (logger == NULL) {
+        printf("No se pudo crear el logger\n");
+        return EXIT_FAILURE;
+    }
 
     tipo_io tipo = obtener_tipo(argv[2]);
 
     int fd_conexion = creaConex(IP_SCHEDULER, "4445");
 
     handC(fd_conexion, MODULO_IO);
+
+    log_info(logger, "## Conectado a Kernel Scheduler");   // <-- log obligatorio que faltaba
 
     iniciar_io(fd_conexion, tipo, logger);
 

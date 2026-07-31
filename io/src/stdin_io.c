@@ -12,6 +12,8 @@ void atender_stdin(int socket_kernel, t_log* logger) {
     recv(socket_kernel, &pid,      sizeof(int), MSG_WAITALL);
     recv(socket_kernel, &cantidad, sizeof(int), MSG_WAITALL);
 
+    log_info(logger, "## PID: %d - Inicio de IO", pid);
+
     log_info(logger, "## PID: %d - Ingrese %d caracteres:", pid, cantidad);
 
     char* buffer = malloc(cantidad);
@@ -30,6 +32,8 @@ void atender_stdin(int socket_kernel, t_log* logger) {
         memcpy(buffer, entrada, longitud);
         memset(buffer + longitud, '\0', cantidad - longitud);
     }
+
+    log_info(logger, "## PID: %d - Fin de IO", pid);
 
     int ok = 1;
     send(socket_kernel, &pid, sizeof(int), 0);
