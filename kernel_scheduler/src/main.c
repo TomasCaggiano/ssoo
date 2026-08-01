@@ -609,9 +609,9 @@ void pasar_a_ready(t_pcb* pcb) {
     queue_push(colas_prioridad[prioridad], pcb);
     pthread_mutex_unlock(&mutex_ready);
 
-    verificar_desalojo(pcb);
 
     sem_post(&sem_ready);
+    verificar_desalojo(pcb);
 }
 void pasar_a_ready_al_frente(t_pcb* pcb) {
     t_estado estado_anterior = pcb->estado;
