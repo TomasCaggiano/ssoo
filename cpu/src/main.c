@@ -875,7 +875,7 @@ void ciclo_cpu(int fd_scheduler, int fd_kernel_memory, int fd_memory_stick, uint
             return;
         }
 
-        log_info(logger,"PID: %u - FETCH - PC: %u - Instruccion: %s",pid,cpu.PC,linea);
+        log_info(logger, "## PID: %u - FETCH - Program Counter: %u", pid, cpu.PC);
 
         t_instruccion inst = decode(linea);
         log_info(logger,

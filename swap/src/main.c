@@ -65,7 +65,8 @@ int main(int argc, char* argv[])
 
     handC(fd_conexion, MODULO_SWAP);
 
-    log_info(logger, "Handshake exitoso con Kernel Memory");
+    log_info(logger, "## Conectado a Kernel Memory");
+
 
 
 
@@ -194,7 +195,7 @@ void escribir_bloque(uint32_t numero_bloque, void* buffer)
         return;
     }
 
-    log_debug(logger, "Escritura del bloque: %u", numero_bloque);
+    log_info(logger, "## Escritura del bloque: %u", numero_bloque);
 }
 
 void leer_bloque(uint32_t numero_bloque, void* buffer)
@@ -210,5 +211,5 @@ void leer_bloque(uint32_t numero_bloque, void* buffer)
         return;
     }
 
-    log_debug(logger, "Lectura del bloque: %u", numero_bloque);
+   log_info(logger, "## Lectura del bloque: %u", numero_bloque);
 }

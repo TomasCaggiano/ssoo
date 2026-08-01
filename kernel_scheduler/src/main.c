@@ -642,6 +642,8 @@ void pasar_a_ready_al_frente(t_pcb* pcb) {
 }
 void pasar_a_ready_suspendido(t_pcb* pcb)
 {
+    t_estado anterior = pcb->estado; 
+
     pcb->estado = READY_SUSPENDED;
     pcb->hora_suspension = time(NULL);   // NUEVO
 
@@ -651,18 +653,19 @@ void pasar_a_ready_suspendido(t_pcb* pcb)
 
     sem_post(&sem_ready_suspendido);
 
-    log_info(logger, "PID %u -> READY_SUSPENDED\n", pcb->pid);
+   log_info(logger, "## (%u) Pasa del estado %s al estado READY_SUSPENDED", pcb->pid, nombre_estado(anterior));
 }
 
 void pasar_a_block_suspendido(t_pcb* pcb)
 {
+    t_estado anterior = pcb->estado; 
     pcb->estado = BLOCKED_SUSPENDED;
 
     pthread_mutex_lock(&mutex_block_suspendido);
     queue_push(cola_block_suspendido, pcb);
     pthread_mutex_unlock(&mutex_block_suspendido);
 
-    log_info(logger, "PID %u -> BLOCKED_SUSPENDED\n", pcb->pid);
+   log_info(logger, "## (%u) Pasa del estado %s al estado BLOCKED_SUSPENDED", pcb->pid, nombre_estado(anterior));
 }
 
 int avisar_finalizacion_proceso(uint32_t pid)
@@ -1154,6 +1157,7 @@ void* escuchar_cpu(void* arg) {
         switch ((t_motivo_retorno) ret.motivo) {
 
             case MOTIVO_EXIT:
+                log_info(logger, "## (%u) - Solicitó syscall: EXIT", pcb->pid);
                 pasar_a_exit(pcb, "EXIT");
                 sem_post(&sem_cpu_libre);
                 break;
@@ -1176,9 +1180,10 @@ void* escuchar_cpu(void* arg) {
             case MOTIVO_BLOCK_IO: {
                 t_solicitud_io solicitud;
                 recv(cpu->fd_cpu, &solicitud, sizeof(t_solicitud_io), MSG_WAITALL);
-                log_info(logger,
-"## (%u) - Solicitó syscall: IO",
-pcb->pid);
+                    const char* nombre_syscall_io =
+                  (solicitud.tipo == IO_TIPO_STDIN)  ? "STDIN"  :
+                     (solicitud.tipo == IO_TIPO_SLEEP)  ? "SLEEP"  :
+                                              "STDOUT";
                 char* buffer_stdout = NULL;
                 if (solicitud.tipo == IO_TIPO_STDOUT && solicitud.tamanio_datos > 0) {
                     buffer_stdout = malloc(solicitud.tamanio_datos);
@@ -1236,7 +1241,13 @@ pcb->pid);
             }
 
             case MOTIVO_MEM_ALLOC:
+                 log_info(logger, "## (%u) - Solicitó syscall: MEM_ALLOC", pcb->pid);
+    pasar_a_ready(pcb);
+    sem_post(&sem_cpu_libre);
+    break;
+
             case MOTIVO_MEM_FREE:
+            log_info(logger, "## (%u) - Solicitó syscall: MEM_FREE", pcb->pid);
                 pasar_a_ready(pcb);
                 sem_post(&sem_cpu_libre);
                 break;
@@ -1402,6 +1413,7 @@ pcb->pid);
                     m->pid_duenio = (int) siguiente_duenio->pid;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
+                    log_info(logger, "## (%u) Libera el Mutex %s", pcb->pid, sol.nombre);
                     log_info(logger, "[MUTEX] PID %u libero '%s', lo toma PID %u\n",
                            pcb->pid, sol.nombre, siguiente_duenio->pid);
 
@@ -1430,7 +1442,8 @@ sol.nombre);
             case MOTIVO_INIT_PROC: {
                 t_solicitud_init_proc sol;
                 recv(cpu->fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
-
+                
+                log_info(logger, "## (%u) - Solicitó syscall: INIT_PROC", pcb->pid);
                 log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
                          pcb->pid, sol.path, sol.prioridad);
 
@@ -1521,7 +1534,7 @@ void* escuchar_io_individual(void* arg) {
             break;
         }
 
-        log_info(logger, "## (%d) finalizó IO y pasa a READY", pid);
+        
 
         t_pcb* pcb = buscar_en_block((uint32_t) pid);
         int estaba_suspendido = 0;
@@ -1542,7 +1555,10 @@ void* escuchar_io_individual(void* arg) {
             free(buffer);
         }
 
+        log_info(logger, "## (%d) finalizó IO y pasa a %s", pid, estaba_suspendido ? "SUSP. READY" : "READY");
+
         if (estaba_suspendido)
+        
             pasar_a_ready_suspendido(pcb);
         else
             pasar_a_ready(pcb);
@@ -1940,7 +1956,7 @@ void* aceptar_cpus(void* arg) {
         list_add(cpus_conectadas, cpu);
         pthread_mutex_unlock(&mutex_cpus_conectadas);
 
-        log_info(logger, "## CPU %u conectada", id_cpu);
+        log_info(logger, "## CPU %u Conectada", id_cpu);
 
         // un hilo escuchar_cpu por CPU, no uno global
         pthread_t hilo;

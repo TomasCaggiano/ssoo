@@ -113,6 +113,8 @@ uint32_t compaction_delay  = 30000;
 char scripts_basepath[512] = "/home/utnso/plug-n-pray-pruebas";
 //================================================
 
+int leer_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer);
+int escribir_memoria_interna(uint32_t direccion, uint32_t tamanio, void* buffer);
 int memory_stick_conectado(void);
 void escribir_en_swap(uint32_t bloque, void* buffer);
 void leer_de_swap(uint32_t bloque, void* buffer);
@@ -1605,6 +1607,7 @@ void *atender_cliente_memory(void *arg)
     recv(fd, &tipo_modulo, sizeof(int32_t), MSG_WAITALL);
 
     if (tipo_modulo == MODULO_CPU) {
+        log_info(logger, "## CPU %d Conectada", fd);
         log_info(logger, "## CPU Conectada - FD: %d", fd);
         int32_t ok = 0;
         send(fd, &ok, sizeof(int32_t), 0);
@@ -1798,8 +1801,8 @@ void *atender_cliente_memory(void *arg)
         list_add(contextos, ctx);
         pthread_mutex_unlock(&mutex_contextos);
 
-
-        log_info(logger, "MEMORY: PROCESO %u CREADO\n", pid);
+            
+        log_info(logger, "## PID: %u - Proceso Creado", pid);
 
 
         // NUEVO
