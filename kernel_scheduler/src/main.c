@@ -802,7 +802,9 @@ nombre_estado(anterior));
     log_info(logger, "PCB=%p\n", (void*)pcb);
     log_info(logger, "PRIORIDAD=%d\n", pcb->prioridad);
     log_info(logger, "=============================\n");
-
+    pthread_mutex_lock(&cpu->mutex);
+cpu->exec_actual = pcb;
+pthread_mutex_unlock(&cpu->mutex);
     int r = send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
 
     log_info(logger, "send() devolvio %d\n", r);
@@ -1107,7 +1109,9 @@ void* escuchar_cpu(void* arg) {
         log_info(logger, "ESCUCHAR_CPU %u: esperando retorno...\n", cpu->id_cpu);
         fflush(stdout);
         t_cpu_return ret;
-
+        pthread_mutex_lock(&cpu->mutex);
+cpu->exec_actual = NULL;
+pthread_mutex_unlock(&cpu->mutex);
         if (recv(cpu->fd_cpu, &ret, sizeof(t_cpu_return), MSG_WAITALL) <= 0) {
             log_info(logger, "ERROR: se perdio la conexion con la CPU %u. Hilo escuchar_cpu finalizando.\n", cpu->id_cpu);
 
