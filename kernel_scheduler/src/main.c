@@ -557,7 +557,7 @@ void verificar_desalojo(t_pcb* nuevo) {
 
         if (cpu->exec_actual != NULL &&
             nuevo->prioridad < cpu->exec_actual->prioridad) {
-
+    printf("desaloja correcamente");
             log_info(logger,
 "## (%u) Prioridad: %d - Desalojado por cola más prioritaria por el proceso %u con prioridad %d",
 cpu->exec_actual->pid,
@@ -568,6 +568,8 @@ nuevo->prioridad);
             desalojado = cpu->exec_actual;
             pthread_mutex_unlock(&cpu->mutex);
             break; // alcanza con desalojar una CPU para hacerle lugar a 'nuevo'
+        }else{
+            printf("no esta cumpliendo la condicion");
         }
 
         pthread_mutex_unlock(&cpu->mutex);
