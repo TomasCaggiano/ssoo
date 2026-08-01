@@ -106,8 +106,8 @@ void pasar_a_ready(t_pcb* pcb);
 // ==========================
 // COLAS
 // ==========================
-t_pcb* exec_actual = NULL;
-pthread_mutex_t mutex_exec;
+
+
  
 t_queue* cola_new;
 t_list* cola_ready_suspendido;
@@ -140,7 +140,15 @@ typedef struct {
 t_list*         mutexes_sistema;
 pthread_mutex_t mutex_mutexes_sistema;
 
-
+typedef struct {
+    uint32_t id_cpu;
+    int fd_cpu;          // canal principal (envío de PID / t_cpu_return)
+    int fd_interrupt;    // canal de interrupción de ESTA cpu
+    t_pcb* exec_actual;  // qué PCB está corriendo en ESTA cpu (o NULL si libre)
+    pthread_mutex_t mutex; // protege exec_actual y los sends por fd_cpu
+} t_cpu_conectada;
+t_list* cpus_conectadas;
+pthread_mutex_t mutex_cpus_conectadas;
 // ==========================
 // SEMAFOROS
 // ==========================
@@ -159,7 +167,7 @@ int fd_escucha_io;
 int fd_escucha_cpu;
 int fd_escucha_interrupt;
 
-int fd_cpu;
+
 
 int fd_io_stdin;
 int fd_io_stdout;
@@ -169,12 +177,14 @@ int fd_io_sleep;
 // guardamos para loguear, pero como en este checkpoint manejamos una
 // sola CPU conectada (fd_cpu unico, ver esperar_cpu()), alcanza con un
 // solo fd de interrupcion tambien.
-int fd_interrupt_cpu;
-uint32_t id_cpu_conectada;
-pthread_mutex_t mutex_interrupt_cpu;
+
+
+
 // ==========================
 // LECTURA DE CONFIG
 // ==========================
+void* aceptar_cpus(void* arg);
+void* aceptar_interrupciones(void* arg);
 void manejar_bsod(void);
 t_pcb* sacar_mejor_candidato_ready_suspendido(void);
 t_algoritmo_global parsear_algoritmo_global(char* str) {
@@ -343,14 +353,14 @@ void iniciar_colas() {
 }
 
 void iniciar_mutexes() {
-    pthread_mutex_init(&mutex_exec, NULL);
+    cpus_conectadas = list_create();
+pthread_mutex_init(&mutex_cpus_conectadas, NULL);
     pthread_mutex_init(&mutex_new, NULL);
     pthread_mutex_init(&mutex_ready, NULL);
     pthread_mutex_init(&mutex_block_suspendido, NULL);
     pthread_mutex_init(&mutex_ready_suspendido, NULL);
     pthread_mutex_init(&mutex_exit, NULL);
     pthread_mutex_init(&mutex_fd_memory, NULL);
-    pthread_mutex_init(&mutex_interrupt_cpu, NULL);
     lista_blocked = list_create();
     pthread_mutex_init(&mutex_blocked, NULL);
 
@@ -367,7 +377,7 @@ void iniciar_semaforos() {
     sem_init(&sem_new, 0, 0);
     sem_init(&sem_ready, 0, 0);
     sem_init(&sem_ready_suspendido, 0, 0);
-    sem_init(&sem_cpu_libre, 0, 1);
+    sem_init(&sem_cpu_libre, 0, 0);
 }
 
 
@@ -487,21 +497,34 @@ int avisar_proceso_creado(uint32_t pid, const char* path)
 // corresponda segun pcb->cpu_asignada.
 void enviar_interrupcion(uint32_t pid) {
 
-    pthread_mutex_lock(&mutex_interrupt_cpu);
-    int fd = fd_interrupt_cpu;
-    pthread_mutex_unlock(&mutex_interrupt_cpu);
+    pthread_mutex_lock(&mutex_cpus_conectadas);
 
-    if (fd == -1) {
-        log_info(logger, "ADVERTENCIA: se quiso interrumpir PID %u pero no hay canal de interrupcion activo\n", pid);
-        return;
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+
+        pthread_mutex_lock(&cpu->mutex);
+
+        if (cpu->exec_actual != NULL && cpu->exec_actual->pid == pid) {
+            if (cpu->fd_interrupt == -1) {
+                log_info(logger, "ADVERTENCIA: se quiso interrumpir PID %u pero la CPU %u no tiene canal de interrupcion activo\n", pid, cpu->id_cpu);
+                pthread_mutex_unlock(&cpu->mutex);
+                break;
+            }
+
+            t_interrupcion msg;
+            msg.pid = pid;
+            send(cpu->fd_interrupt, &msg, sizeof(t_interrupcion), 0);
+
+            log_info(logger, "[INTERRUPT] Enviada orden de desalojo para PID %u (CPU %u)\n", pid, cpu->id_cpu);
+
+            pthread_mutex_unlock(&cpu->mutex);
+            break;
+        }
+
+        pthread_mutex_unlock(&cpu->mutex);
     }
 
-    t_interrupcion msg;
-    msg.pid = pid;
-
-    send(fd, &msg, sizeof(t_interrupcion), 0);
-
-    log_info(logger, "[INTERRUPT] Enviada orden de desalojo para PID %u\n", pid);
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
 }
 
 // ==========================
@@ -522,21 +545,32 @@ void verificar_desalojo(t_pcb* nuevo) {
 
     t_pcb* desalojado = NULL;
 
-    pthread_mutex_lock(&mutex_exec);
+    pthread_mutex_lock(&mutex_cpus_conectadas);
 
-    if (exec_actual != NULL &&
-        nuevo->prioridad < exec_actual->prioridad) {
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
 
-        log_info(logger,
+        pthread_mutex_lock(&cpu->mutex);
+
+        if (cpu->exec_actual != NULL &&
+            nuevo->prioridad < cpu->exec_actual->prioridad) {
+
+            log_info(logger,
 "## (%u) Prioridad: %d - Desalojado por cola más prioritaria por el proceso %u con prioridad %d",
-exec_actual->pid,
-exec_actual->prioridad,
+cpu->exec_actual->pid,
+cpu->exec_actual->prioridad,
 nuevo->pid,
 nuevo->prioridad);
-        desalojado = exec_actual;
+
+            desalojado = cpu->exec_actual;
+            pthread_mutex_unlock(&cpu->mutex);
+            break; // alcanza con desalojar una CPU para hacerle lugar a 'nuevo'
+        }
+
+        pthread_mutex_unlock(&cpu->mutex);
     }
 
-    pthread_mutex_unlock(&mutex_exec);
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
 
     if (desalojado != NULL) {
         // El reencolado de 'desalojado' en READY y la liberacion de
@@ -676,30 +710,63 @@ t_pcb* sacar_de_ready() {
 // ==========================
 // ENVIAR A CPU
 // ==========================
+t_cpu_conectada* buscar_cpu_libre() {
+    pthread_mutex_lock(&mutex_cpus_conectadas);
+
+    t_cpu_conectada* elegida = NULL;
+
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual == NULL) {
+            elegida = cpu;
+            pthread_mutex_unlock(&cpu->mutex);
+            break;
+        }
+        pthread_mutex_unlock(&cpu->mutex);
+    }
+
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
+    return elegida;
+}
+
 void enviar_a_cpu(t_pcb* pcb) {
 
- t_estado anterior = pcb->estado;
+    t_estado anterior = pcb->estado;
 
-pcb->estado = EXEC;
+    pcb->estado = EXEC;
 
-log_info(logger,
+    log_info(logger,
 "## (%u) Pasa del estado %s al estado EXEC",
 pcb->pid,
 nombre_estado(anterior));
-    pcb->cpu_asignada = (int)id_cpu_conectada;
 
-    pthread_mutex_lock(&mutex_exec);
-    exec_actual = pcb;
-    pthread_mutex_unlock(&mutex_exec);
+    t_cpu_conectada* cpu = buscar_cpu_libre();
+
+    if (cpu == NULL) {
+        // No debería pasar (sem_cpu_libre ya garantizó que hay una libre),
+        // pero por las dudas no perdemos el PCB.
+        log_info(logger, "ADVERTENCIA: no se encontro CPU libre para PID %u\n", pcb->pid);
+        pasar_a_ready(pcb);
+        sem_post(&sem_cpu_libre);
+        return;
+    }
+
+    pcb->cpu_asignada = (int) cpu->id_cpu;
+
+    pthread_mutex_lock(&cpu->mutex);
+    cpu->exec_actual = pcb;
+    pthread_mutex_unlock(&cpu->mutex);
 
     log_info(logger, "\n=============================\n");
-    log_info(logger, "ENVIANDO A CPU\n");
+    log_info(logger, "ENVIANDO A CPU %u\n", cpu->id_cpu);
     log_info(logger, "PID=%u\n", pcb->pid);
     log_info(logger, "PCB=%p\n", (void*)pcb);
     log_info(logger, "PRIORIDAD=%d\n", pcb->prioridad);
     log_info(logger, "=============================\n");
 
-    int r = send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+    int r = send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
 
     log_info(logger, "send() devolvio %d\n", r);
     fflush(stdout);
@@ -833,11 +900,22 @@ void* vigilar_quantum(void* arg) {
 
     usleep(rr_quantum_ms * 1000);
 
-    pthread_mutex_lock(&mutex_exec);
-    int sigue_siendo_valido = (exec_actual != NULL
-                                && exec_actual->pid == pid_vigilado
-                                && exec_actual->quantum_gen == gen_esperada);
-    pthread_mutex_unlock(&mutex_exec);
+     int sigue_siendo_valido = 0;
+
+    pthread_mutex_lock(&mutex_cpus_conectadas);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual != NULL
+            && cpu->exec_actual->pid == pid_vigilado
+            && cpu->exec_actual->quantum_gen == gen_esperada) {
+            sigue_siendo_valido = 1;
+            pthread_mutex_unlock(&cpu->mutex);
+            break;
+        }
+        pthread_mutex_unlock(&cpu->mutex);
+    }
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
 
     if (sigue_siendo_valido) {
         log_info(logger,
@@ -858,11 +936,11 @@ void lanzar_vigilante_quantum_si_corresponde(t_pcb* pcb) {
 
     if (!es_rr) return;
 
-    uint32_t gen_actual;
-    pthread_mutex_lock(&mutex_exec);
-    pcb->quantum_gen++;          // <-- NUEVO: nueva generación para esta entrada a EXEC
-    gen_actual = pcb->quantum_gen;
-    pthread_mutex_unlock(&mutex_exec);
+      // pcb->quantum_gen es un campo del PCB (no de la CPU), asi que no
+    // necesita el lock de mutex_cpus_conectadas: solo un hilo a la vez
+    // llega a este punto para un mismo pcb (el que lo despacho a EXEC).
+    pcb->quantum_gen++;          // nueva generación para esta entrada a EXEC
+    uint32_t gen_actual = pcb->quantum_gen;
 
     t_arg_quantum* arg = malloc(sizeof(t_arg_quantum));
     arg->pid = pcb->pid;
@@ -882,14 +960,20 @@ t_mutex_sistema* buscar_mutex(const char* nombre) {
 }
 
 t_pcb* buscar_pcb_por_pid(uint32_t pid) {
-    // Busca en todas las colas
-    pthread_mutex_lock(&mutex_exec);
-    if (exec_actual && exec_actual->pid == pid) {
-        t_pcb* r = exec_actual;
-        pthread_mutex_unlock(&mutex_exec);
-        return r;
+    // Busca en todas las CPUs conectadas
+    pthread_mutex_lock(&mutex_cpus_conectadas);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual != NULL && cpu->exec_actual->pid == pid) {
+            t_pcb* r = cpu->exec_actual;
+            pthread_mutex_unlock(&cpu->mutex);
+            pthread_mutex_unlock(&mutex_cpus_conectadas);
+            return r;
+        }
+        pthread_mutex_unlock(&cpu->mutex);
     }
-    pthread_mutex_unlock(&mutex_exec);
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
 
     pthread_mutex_lock(&mutex_blocked);
     for (int i = 0; i < list_size(lista_blocked); i++) {
@@ -969,31 +1053,56 @@ void escribir_stdin_en_memoria(uint32_t pid, uint32_t direccion, uint32_t tamani
 // ==========================
 void* escuchar_cpu(void* arg) {
 
+    t_cpu_conectada* cpu = (t_cpu_conectada*) arg;
+
     while (1) {
 
-        log_info(logger, "ESCUCHAR_CPU: esperando retorno...\n");
-        fflush(stdout);            
+        log_info(logger, "ESCUCHAR_CPU %u: esperando retorno...\n", cpu->id_cpu);
+        fflush(stdout);
         t_cpu_return ret;
 
-        if (recv(fd_cpu, &ret, sizeof(t_cpu_return), MSG_WAITALL) <= 0) {
-            log_info(logger, "ERROR: se perdio la conexion con la CPU. Hilo escuchar_cpu finalizando.\n");
+        if (recv(cpu->fd_cpu, &ret, sizeof(t_cpu_return), MSG_WAITALL) <= 0) {
+            log_info(logger, "ERROR: se perdio la conexion con la CPU %u. Hilo escuchar_cpu finalizando.\n", cpu->id_cpu);
+
+            // Sacar la CPU de la lista de conectadas
+            pthread_mutex_lock(&mutex_cpus_conectadas);
+            list_remove_element(cpus_conectadas, cpu);
+            pthread_mutex_unlock(&mutex_cpus_conectadas);
+
+            // Si tenia un proceso ejecutando, se re-encola a READY
+            // (revisar enunciado de la catedra si en cambio corresponde EXIT)
+            pthread_mutex_lock(&cpu->mutex);
+            t_pcb* huerfano = cpu->exec_actual;
+            cpu->exec_actual = NULL;
+            pthread_mutex_unlock(&cpu->mutex);
+
+            if (huerfano != NULL) {
+                log_info(logger, "ADVERTENCIA: PID %u quedo huerfano por caida de CPU %u, se reencola a READY\n",
+                    huerfano->pid, cpu->id_cpu);
+                pasar_a_ready(huerfano);
+            }
+
+            if (cpu->fd_cpu != -1) close(cpu->fd_cpu);
+            if (cpu->fd_interrupt != -1) close(cpu->fd_interrupt);
+            pthread_mutex_destroy(&cpu->mutex);
+            free(cpu);
             break;
         }
 
-        log_info(logger, "ESCUCHAR_CPU: retorno pid=%u motivo=%u\n", ret.pid, ret.motivo);
+        log_info(logger, "ESCUCHAR_CPU %u: retorno pid=%u motivo=%u\n", cpu->id_cpu, ret.pid, ret.motivo);
         fflush(stdout);
 
         t_pcb* pcb = NULL;
 
-        pthread_mutex_lock(&mutex_exec);
-        if (exec_actual != NULL && exec_actual->pid == ret.pid) {
-            pcb = exec_actual;
-            exec_actual = NULL;
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual != NULL && cpu->exec_actual->pid == ret.pid) {
+            pcb = cpu->exec_actual;
+            cpu->exec_actual = NULL;
         }
-        pthread_mutex_unlock(&mutex_exec);
+        pthread_mutex_unlock(&cpu->mutex);
 
         if (pcb == NULL) {
-            log_info(logger, "ADVERTENCIA: la CPU devolvio PID %u pero no coincide con exec_actual\n", ret.pid);
+            log_info(logger, "ADVERTENCIA: la CPU %u devolvio PID %u pero no coincide con su exec_actual\n", cpu->id_cpu, ret.pid);
             sem_post(&sem_cpu_libre);
             continue;
         }
@@ -1021,34 +1130,19 @@ void* escuchar_cpu(void* arg) {
                 break;
 
             case MOTIVO_BLOCK_IO: {
-                // Justo despues de t_cpu_return con MOTIVO_BLOCK_IO, la CPU
-                // manda un t_solicitud_io (y, si es STDOUT, el buffer de
-                // datos a continuacion). Ver protocolo_cpu.h y ciclo_cpu en
-                // cpu/main.c.
                 t_solicitud_io solicitud;
-                recv(fd_cpu, &solicitud, sizeof(t_solicitud_io), MSG_WAITALL);
+                recv(cpu->fd_cpu, &solicitud, sizeof(t_solicitud_io), MSG_WAITALL);
                 log_info(logger,
 "## (%u) - Solicitó syscall: IO",
 pcb->pid);
                 char* buffer_stdout = NULL;
                 if (solicitud.tipo == IO_TIPO_STDOUT && solicitud.tamanio_datos > 0) {
                     buffer_stdout = malloc(solicitud.tamanio_datos);
-                    recv(fd_cpu, buffer_stdout, solicitud.tamanio_datos, MSG_WAITALL);
+                    recv(cpu->fd_cpu, buffer_stdout, solicitud.tamanio_datos, MSG_WAITALL);
                 }
-                pthread_mutex_lock(&mutex_exec);
-exec_actual = NULL;
-pthread_mutex_unlock(&mutex_exec);
+
                 pasar_a_block(pcb);
 
-                // Reenviamos al modulo IO correspondiente EXACTAMENTE lo
-                // que cada atender_* espera leer (ver stdin_io.c,
-                // stdout_io.c, sleep_io.c):
-                //   STDIN:  int pid, int cantidad
-                //   SLEEP:  int pid, int milisegundos
-                //   STDOUT: int pid, int size, <size bytes de buffer>
-                // El codigo de operacion (op_code) se manda primero,
-                // igual que antes, para que codIO.c (el dispatcher del
-                // lado IO) sepa cual atender_* invocar.
                 int pid_wire = (int) pcb->pid;
 
                 switch ((t_io_tipo) solicitud.tipo) {
@@ -1099,26 +1193,18 @@ pthread_mutex_unlock(&mutex_exec);
 
             case MOTIVO_MEM_ALLOC:
             case MOTIVO_MEM_FREE:
-                // La operacion de memoria ya fue resuelta por la CPU
-                // contra Kernel Memory antes de devolver el PID: el
-                // proceso simplemente vuelve a READY.
                 pasar_a_ready(pcb);
                 sem_post(&sem_cpu_libre);
                 break;
 
             case MOTIVO_INTERRUPTED:
-                // Confirmacion de que la CPU efectivamente desalojo al
-                // proceso (por expropiacion de prioridad o fin de
-                // quantum). Reencolamos AHORA, no en verificar_desalojo,
-                // para no duplicar el PCB mientras la CPU todavia lo
-                // tenia en ejecucion.
                 pasar_a_ready(pcb);
                 sem_post(&sem_cpu_libre);
                 break;
 
             case MOTIVO_MUTEX_CREATE: {
                 t_solicitud_mutex sol;
-                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+                recv(cpu->fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
                 log_info(logger,
                 "## (%u) - Solicitó syscall: MUTEX_CREATE",
                     pcb->pid);
@@ -1139,21 +1225,19 @@ pthread_mutex_unlock(&mutex_exec);
 
                 pthread_mutex_unlock(&mutex_mutexes_sistema);
 
-                // El proceso sigue ejecutando: respondemos ok y le
-                // devolvemos su propio PID.
                 int32_t ok = 0;
-                send(fd_cpu, &ok, sizeof(int32_t), 0);
-                send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-                pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
-                // No liberamos sem_cpu_libre: la CPU sigue con el mismo proceso.
+                send(cpu->fd_cpu, &ok, sizeof(int32_t), 0);
+                send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+
+                pthread_mutex_lock(&cpu->mutex);
+                cpu->exec_actual = pcb;
+                pthread_mutex_unlock(&cpu->mutex);
                 break;
             }
 
             case MOTIVO_MUTEX_LOCK: {
                 t_solicitud_mutex sol;
-                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+                recv(cpu->fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
                 log_info(logger,
 "## (%u) - Solicitó syscall: MUTEX_LOCK",
 pcb->pid);
@@ -1164,20 +1248,18 @@ pcb->pid);
                 if (m == NULL) {
                     log_info(logger, "[MUTEX] ERROR: LOCK sobre mutex inexistente '%s'\n",
                            sol.nombre);
-                    // Tratamos como si fuera libre para no trabar la CPU
                     int32_t bloqueado = 0;
-                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
-                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-                    pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
+                    send(cpu->fd_cpu, &bloqueado, sizeof(int32_t), 0);
+                    send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    pthread_mutex_lock(&cpu->mutex);
+                    cpu->exec_actual = pcb;
+                    pthread_mutex_unlock(&cpu->mutex);
                     break;
                 }
 
                 pthread_mutex_lock(&mutex_mutexes_sistema);
 
                 if (m->pid_duenio == -1) {
-                    // Mutex libre: el proceso lo toma y sigue ejecutando
                     m->pid_duenio = (int) pcb->pid;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
@@ -1187,19 +1269,15 @@ pthread_mutex_unlock(&mutex_exec);
 pcb->pid,
 sol.nombre);
                     int32_t bloqueado = 0;
-                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
-                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-                    pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
-                    // No liberamos sem_cpu_libre
+                    send(cpu->fd_cpu, &bloqueado, sizeof(int32_t), 0);
+                    send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+
+                    pthread_mutex_lock(&cpu->mutex);
+                    cpu->exec_actual = pcb;
+                    pthread_mutex_unlock(&cpu->mutex);
                 } else {
-                    // Mutex ocupado: el proceso se bloquea
                     list_add(m->cola_espera, pcb);
-
-                    // Aplicar herencia de prioridad al dueño actual
                     aplicar_herencia(m, pcb);
-
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
                     log_info(logger, "[MUTEX] PID %u bloqueado esperando '%s' (dueño: PID %d)\n",
@@ -1207,30 +1285,27 @@ pthread_mutex_unlock(&mutex_exec);
 
                     pasar_a_block(pcb);
 
-                    // La CPU necesita un nuevo proceso para ejecutar
                     int32_t bloqueado = 1;
-                    send(fd_cpu, &bloqueado, sizeof(int32_t), 0);
+                    send(cpu->fd_cpu, &bloqueado, sizeof(int32_t), 0);
 
-                    // Sacamos un proceso de READY para mandárselo a la CPU
                     sem_wait(&sem_ready);
                     t_pcb* siguiente = sacar_de_ready();
 
                     if (siguiente != NULL) {
-                        pthread_mutex_lock(&mutex_exec);
-                        exec_actual = siguiente;
                         siguiente->estado = EXEC;
-                        siguiente->cpu_asignada = (int) id_cpu_conectada;
-                        pthread_mutex_unlock(&mutex_exec);
+                        siguiente->cpu_asignada = (int) cpu->id_cpu;
 
-                        send(fd_cpu, &siguiente->pid, sizeof(uint32_t), 0);
+                        pthread_mutex_lock(&cpu->mutex);
+                        cpu->exec_actual = siguiente;
+                        pthread_mutex_unlock(&cpu->mutex);
+
+                        send(cpu->fd_cpu, &siguiente->pid, sizeof(uint32_t), 0);
                         lanzar_vigilante_quantum_si_corresponde(siguiente);
                     } else {
-                        // No hay procesos listos: mandamos el mismo PID
-                        // (la CPU lo recargará y quedará esperando)
-                        pthread_mutex_lock(&mutex_exec);
-                        exec_actual = pcb;
-                        pthread_mutex_unlock(&mutex_exec);
-                        send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                        pthread_mutex_lock(&cpu->mutex);
+                        cpu->exec_actual = pcb;
+                        pthread_mutex_unlock(&cpu->mutex);
+                        send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
                     }
                 }
                 break;
@@ -1238,7 +1313,7 @@ pthread_mutex_unlock(&mutex_exec);
 
             case MOTIVO_MUTEX_UNLOCK: {
                 t_solicitud_mutex sol;
-                recv(fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
+                recv(cpu->fd_cpu, &sol, sizeof(t_solicitud_mutex), MSG_WAITALL);
                     log_info(logger,
 "## (%u) - Solicitó syscall: MUTEX_UNLOCK",
 pcb->pid);
@@ -1250,19 +1325,17 @@ pcb->pid);
                     log_info(logger, "[MUTEX] ERROR: UNLOCK invalido sobre '%s' por PID %u\n",
                            sol.nombre, pcb->pid);
                     int32_t ok = 0;
-                    send(fd_cpu, &ok, sizeof(int32_t), 0);
-                    send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-                    pthread_mutex_lock(&mutex_exec);
-                    exec_actual = pcb;
-                    pthread_mutex_unlock(&mutex_exec);
+                    send(cpu->fd_cpu, &ok, sizeof(int32_t), 0);
+                    send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    pthread_mutex_lock(&cpu->mutex);
+                    cpu->exec_actual = pcb;
+                    pthread_mutex_unlock(&cpu->mutex);
                     break;
                 }
 
-                // Restaurar prioridad del dueño antes de liberar
                 restaurar_prioridad(pcb);
 
                 if (list_size(m->cola_espera) > 0) {
-                    // Hay procesos esperando: el primero toma el mutex
                     t_pcb* siguiente_duenio = list_remove(m->cola_espera, 0);
                     m->pid_duenio = (int) siguiente_duenio->pid;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
@@ -1270,11 +1343,9 @@ pcb->pid);
                     log_info(logger, "[MUTEX] PID %u libero '%s', lo toma PID %u\n",
                            pcb->pid, sol.nombre, siguiente_duenio->pid);
 
-                    // Sacar de blocked y pasar a ready
                     sacar_de_block(siguiente_duenio);
                     pasar_a_ready(siguiente_duenio);
                 } else {
-                    // Nadie esperaba: el mutex queda libre
                     m->pid_duenio = -1;
                     pthread_mutex_unlock(&mutex_mutexes_sistema);
 
@@ -1284,48 +1355,45 @@ pcb->pid,
 sol.nombre);
                 }
 
-                // El proceso que hizo UNLOCK sigue ejecutando
                 int32_t ok = 0;
-                send(fd_cpu, &ok, sizeof(int32_t), 0);
-                send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
-                pthread_mutex_lock(&mutex_exec);
-exec_actual = pcb;
-pthread_mutex_unlock(&mutex_exec);
-                // No liberamos sem_cpu_libre
+                send(cpu->fd_cpu, &ok, sizeof(int32_t), 0);
+                send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+
+                pthread_mutex_lock(&cpu->mutex);
+                cpu->exec_actual = pcb;
+                pthread_mutex_unlock(&cpu->mutex);
                 break;
             }
 
-         case MOTIVO_INIT_PROC: {
-    t_solicitud_init_proc sol;
-    recv(fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
+            case MOTIVO_INIT_PROC: {
+                t_solicitud_init_proc sol;
+                recv(cpu->fd_cpu, &sol, sizeof(t_solicitud_init_proc), MSG_WAITALL);
 
-    log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
-             pcb->pid, sol.path, sol.prioridad);
+                log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
+                         pcb->pid, sol.path, sol.prioridad);
 
-      static uint32_t proximo_pid_global = 100;
-        uint32_t nuevo_pid = proximo_pid_global++;
+                static uint32_t proximo_pid_global = 100;
+                uint32_t nuevo_pid = proximo_pid_global++;
 
-       t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
-      hijo->prioridad = sol.prioridad;
+                t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
+                hijo->prioridad = sol.prioridad;
 
-      pthread_mutex_lock(&mutex_new);
-      queue_push(cola_new, hijo);      // ← primero encolar
-      pthread_mutex_unlock(&mutex_new);
+                pthread_mutex_lock(&mutex_new);
+                queue_push(cola_new, hijo);
+                pthread_mutex_unlock(&mutex_new);
 
-      sem_post(&sem_new);              // ← después despertar al largo plazo
+                sem_post(&sem_new);
 
-      // El proceso padre sigue en EXEC
-      pthread_mutex_lock(&mutex_exec);
-      exec_actual = pcb;
-      pthread_mutex_unlock(&mutex_exec);
+                pthread_mutex_lock(&cpu->mutex);
+                cpu->exec_actual = pcb;
+                pthread_mutex_unlock(&cpu->mutex);
 
-      int32_t ok = 0;
-      send(fd_cpu, &ok, sizeof(int32_t), 0);
-      send(fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                int32_t ok = 0;
+                send(cpu->fd_cpu, &ok, sizeof(int32_t), 0);
+                send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
 
-     // NO liberar sem_cpu_libre
-      break;
-    }
+                break;
+            }
 
             default:
                 log_info(logger, "ADVERTENCIA: motivo de retorno desconocido (%u) para PID %u\n", ret.motivo, ret.pid);
@@ -1456,33 +1524,7 @@ void esperar_io() {
     lanzar_hilos_io();
 }
 
-// ==========================
-// ESPERAR CONEXION DE INTERRUPCION DE LA CPU
-// ==========================
-// Debe llamarse DESPUES de inicServ(PUERTO_INTERRUPT) y ANTES (o en
-// paralelo, pero antes de que la CPU intente conectar) de que la CPU
-// arranque, ya que la CPU se conecta a este puerto en su propio main().
-void esperar_interrupt_cpu() {
 
-    log_info(logger, "Esperando canal de interrupcion de la CPU...\n");
-
-    int fd = accept(fd_escucha_interrupt, NULL, NULL);
-    uint32_t id_cpu;
-
-    recv(fd, &id_cpu, sizeof(uint32_t), MSG_WAITALL);
-
-    pthread_mutex_lock(&mutex_interrupt_cpu);
-    fd_interrupt_cpu = fd;
-    id_cpu_conectada = id_cpu;
-    pthread_mutex_unlock(&mutex_interrupt_cpu);
-
-    log_info(logger, "Canal de interrupcion conectado (CPU id=%u)\n", id_cpu_conectada);
-}
-void* hilo_esperar_interrupt_cpu(void* arg) {
-    esperar_interrupt_cpu();
-    log_info(logger, "## CPU %u Conectada (canal de interrupcion)\n", id_cpu_conectada);
-    return NULL;
-}
 // ==========================
 // LARGO PLAZO
 // ==========================
@@ -1639,13 +1681,18 @@ void manejar_bsod(void) {
 
     log_error(logger, "## Blue Screen of Death - Memoria corrupta, finalizando todos los Procesos");
 
-    // EXEC
-    pthread_mutex_lock(&mutex_exec);
-    if (exec_actual != NULL) {
-        finalizar_pcb_por_bsod(exec_actual);
-        exec_actual = NULL;
+     // EXEC (todas las CPUs conectadas)
+    pthread_mutex_lock(&mutex_cpus_conectadas);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual != NULL) {
+            finalizar_pcb_por_bsod(cpu->exec_actual);
+            cpu->exec_actual = NULL;
+        }
+        pthread_mutex_unlock(&cpu->mutex);
     }
-    pthread_mutex_unlock(&mutex_exec);
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
 
     // NEW
     pthread_mutex_lock(&mutex_new);
@@ -1707,19 +1754,40 @@ void* escuchar_eventos_memory(void* arg) {
         }
 
         if (evento == OP_INICIO_COMPACTACION) {
-            log_info(logger, "## Inicio de compactación");
+    log_info(logger, "## Inicio de compactación");
 
-            // TODO multi-CPU: acá habria que desalojar a TODAS las CPUs
-            // conectadas y esperar la confirmacion de cada una. Con una
-            // sola CPU (checkpoint actual), la que pidio el MEM_ALLOC ya
-            // esta bloqueada esperando a Memory, asi que no hay nada mas
-            // que desalojar.
+    uint32_t pid_solicitante;
+    recv(fd_memory_compactacion, &pid_solicitante, sizeof(uint32_t), MSG_WAITALL);
 
-            int32_t ok = 0;
-            send(fd_memory_compactacion, &ok, sizeof(int32_t), 0);
+    int pendientes = 0;
 
-            log_info(logger, "## Fin de compactación");
+    pthread_mutex_lock(&mutex_cpus_conectadas);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+        pthread_mutex_lock(&cpu->mutex);
+        if (cpu->exec_actual != NULL && cpu->exec_actual->pid != pid_solicitante) {
+            pendientes++;
+            pthread_mutex_unlock(&cpu->mutex);
+            enviar_interrupcion(cpu->exec_actual->pid);
+        } else {
+            pthread_mutex_unlock(&cpu->mutex);
         }
+    }
+    pthread_mutex_unlock(&mutex_cpus_conectadas);
+
+    for (int i = 0; i < pendientes; i++) {
+        sem_wait(&sem_cpu_libre);
+    }
+
+    int32_t ok = 0;
+    send(fd_memory_compactacion, &ok, sizeof(int32_t), 0);
+
+    for (int i = 0; i < pendientes; i++) {
+        sem_post(&sem_cpu_libre);
+    }
+
+    log_info(logger, "## Fin de compactación");
+}
         else if (evento == OP_MEMORIA_LIBERADA) {
     // Dispara el reintento de desuspensión: llegó de Kernel Memory,
     // no de "alguien entró a SUSP.READY".
@@ -1757,6 +1825,62 @@ t_pcb* sacar_mejor_candidato_ready_suspendido(void)
 
     return mejor;
 }
+void* aceptar_cpus(void* arg) {
+    while (1) {
+        int fd = accept(fd_escucha_cpu, NULL, NULL);
+        if (fd == -1) continue;
+
+        int32_t handshake;
+        recv(fd, &handshake, sizeof(int32_t), MSG_WAITALL);
+        int32_t ok = 0;
+        send(fd, &ok, sizeof(int32_t), 0);
+
+        uint32_t id_cpu;
+        recv(fd, &id_cpu, sizeof(uint32_t), MSG_WAITALL);
+
+        t_cpu_conectada* cpu = malloc(sizeof(t_cpu_conectada));
+        cpu->id_cpu = id_cpu;
+        cpu->fd_cpu = fd;
+        cpu->fd_interrupt = -1; // se completa cuando llegue el canal de interrupción
+        cpu->exec_actual = NULL;
+        pthread_mutex_init(&cpu->mutex, NULL);
+
+        pthread_mutex_lock(&mutex_cpus_conectadas);
+        list_add(cpus_conectadas, cpu);
+        pthread_mutex_unlock(&mutex_cpus_conectadas);
+
+        log_info(logger, "## CPU %u conectada", id_cpu);
+
+        // un hilo escuchar_cpu por CPU, no uno global
+        pthread_t hilo;
+        pthread_create(&hilo, NULL, escuchar_cpu, cpu);
+        pthread_detach(hilo);
+
+        sem_post(&sem_cpu_libre); // una CPU más disponible
+    }
+    return NULL;
+}
+
+void* aceptar_interrupciones(void* arg) {
+    while (1) {
+        int fd = accept(fd_escucha_interrupt, NULL, NULL);
+        if (fd == -1) continue;
+
+        uint32_t id_cpu;
+        recv(fd, &id_cpu, sizeof(uint32_t), MSG_WAITALL);
+
+        pthread_mutex_lock(&mutex_cpus_conectadas);
+        for (int i = 0; i < list_size(cpus_conectadas); i++) {
+            t_cpu_conectada* cpu = list_get(cpus_conectadas, i);
+            if (cpu->id_cpu == id_cpu) {
+                cpu->fd_interrupt = fd;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mutex_cpus_conectadas);
+    }
+    return NULL;
+}
 // ==========================
 // MAIN
 // ==========================
@@ -1784,7 +1908,7 @@ if(logger == NULL){
     iniciar_mutexes();
     iniciar_semaforos();
 
-    fd_interrupt_cpu = -1;
+   
     
     //pthread_t hilo_memory;
     //pthread_create(&hilo_memory, NULL, escuchar_memory, NULL);
@@ -1822,32 +1946,16 @@ if(logger == NULL){
 
     esperar_io();
 
+       // ======================
+    // CPUs (multi-CPU)
     // ======================
-    // CPU
-    // ======================
-    log_info(logger, "Esperando CPU...\n");
+    log_info(logger, "Esperando conexiones de CPU...\n");
 
-    fd_cpu = accept(fd_escucha_cpu, NULL, NULL);
-
-
-    int32_t handshake;
-    recv(fd_cpu, &handshake, sizeof(int32_t), MSG_WAITALL);
-
-    int32_t ok = 0;
-    send(fd_cpu, &ok, sizeof(int32_t), 0);
-
-    // El canal de interrupcion se conecta DESPUES del canal principal de
-    // la CPU (mismo orden en que la CPU lo hace en su main()).
-
-      pthread_t hilo_interrupt_accept;
-    pthread_create(&hilo_interrupt_accept, NULL, hilo_esperar_interrupt_cpu, NULL);
-    pthread_detach(hilo_interrupt_accept);
-    // ======================
-    // HILO CPU
-    // ======================
-    pthread_t hilo_cpu;
-    pthread_create(&hilo_cpu, NULL, escuchar_cpu, NULL);
-    pthread_detach(hilo_cpu);
+    pthread_t hilo_aceptar_cpus, hilo_aceptar_interrupciones;
+    pthread_create(&hilo_aceptar_cpus, NULL, aceptar_cpus, NULL);
+    pthread_detach(hilo_aceptar_cpus);
+    pthread_create(&hilo_aceptar_interrupciones, NULL, aceptar_interrupciones, NULL);
+    pthread_detach(hilo_aceptar_interrupciones);
 
     // ======================
     // PLANIFICADORES

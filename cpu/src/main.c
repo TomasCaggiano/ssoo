@@ -1320,7 +1320,7 @@ log_info(logger, "LOG_LEVEL = %s\n", log_level);
         fd_scheduler,
         MODULO_CPU
     );
-
+    send(fd_scheduler, &id_cpu, sizeof(uint32_t), 0);
     log_info(logger, "Conectado a Scheduler");
 
     int fd_kernel_memory = creaConex(

@@ -1564,12 +1564,13 @@ int desuspender_proceso_de_swap(uint32_t pid)
 
     return 0;
 }
-void solicitar_desalojo_para_compactar(void)
+void solicitar_desalojo_para_compactar(uint32_t pid_solicitante)
 {
     pthread_mutex_lock(&mutex_scheduler_compactacion);
 
     int32_t aviso = OP_INICIO_COMPACTACION;
     send(fd_scheduler_compactacion, &aviso, sizeof(int32_t), 0);
+    send(fd_scheduler_compactacion, &pid_solicitante, sizeof(uint32_t), 0);
 
     int32_t confirmacion;
     recv(fd_scheduler_compactacion, &confirmacion, sizeof(int32_t), MSG_WAITALL);
@@ -1890,7 +1891,7 @@ void *atender_cliente_memory(void *arg)
 
                 if (!hay_espacio)
                 {
-                    solicitar_desalojo_para_compactar();
+                    solicitar_desalojo_para_compactar(pid);
                     compactar_memoria();
                 }
 
