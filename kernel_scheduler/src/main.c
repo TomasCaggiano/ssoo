@@ -167,7 +167,8 @@ int fd_escucha_io;
 int fd_escucha_cpu;
 int fd_escucha_interrupt;
 
-
+t_list* pids_desalojados_por_compactacion;
+pthread_mutex_t mutex_pids_compactacion = PTHREAD_MUTEX_INITIALIZER;
 
 int fd_io_stdin;
 int fd_io_stdout;
@@ -361,11 +362,13 @@ pthread_mutex_init(&mutex_cpus_conectadas, NULL);
     pthread_mutex_init(&mutex_ready_suspendido, NULL);
     pthread_mutex_init(&mutex_exit, NULL);
     pthread_mutex_init(&mutex_fd_memory, NULL);
-    lista_blocked = list_create();
+     lista_blocked = list_create();
     pthread_mutex_init(&mutex_blocked, NULL);
 
     mutexes_sistema = list_create();
     pthread_mutex_init(&mutex_mutexes_sistema, NULL);
+
+    pids_desalojados_por_compactacion = list_create();
 }
 
 void destruir_sistema() {
@@ -593,8 +596,13 @@ void pasar_a_ready(t_pcb* pcb) {
         pcb->pid,
         nombre_estado(estado_anterior)
     );
-    int prioridad = (pcb->prioridad >= 0 && pcb->prioridad < cantidad_colas) ? pcb->prioridad : 0;
-
+    int prioridad = pcb->prioridad;
+    if (prioridad < 0 || prioridad >= cantidad_colas) {
+        log_error(logger,
+            "## (%u) ADVERTENCIA: prioridad %d fuera de rango [0,%d), se usa cola 0 como fallback defensivo",
+            pcb->pid, prioridad, cantidad_colas);
+        prioridad = 0;
+    }
     pthread_mutex_lock(&mutex_ready);
     queue_push(colas_prioridad[prioridad], pcb);
     pthread_mutex_unlock(&mutex_ready);
@@ -605,7 +613,33 @@ void pasar_a_ready(t_pcb* pcb) {
 
     verificar_desalojo(pcb);
 }
+void pasar_a_ready_al_frente(t_pcb* pcb) {
+    t_estado estado_anterior = pcb->estado;
+    pcb->estado = READY;
 
+    log_info(logger,
+        "## (%u) Pasa del estado %s al estado READY (al frente, por compactación)",
+        pcb->pid, nombre_estado(estado_anterior));
+
+    int prioridad = pcb->prioridad;
+    if (prioridad < 0 || prioridad >= cantidad_colas) prioridad = 0;
+
+    pthread_mutex_lock(&mutex_ready);
+
+    t_list* temp = list_create();
+    while (!queue_is_empty(colas_prioridad[prioridad])) {
+        list_add(temp, queue_pop(colas_prioridad[prioridad]));
+    }
+    queue_push(colas_prioridad[prioridad], pcb);
+    for (int i = 0; i < list_size(temp); i++) {
+        queue_push(colas_prioridad[prioridad], list_get(temp, i));
+    }
+    list_destroy(temp);
+
+    pthread_mutex_unlock(&mutex_ready);
+
+    sem_post(&sem_ready);
+}
 void pasar_a_ready_suspendido(t_pcb* pcb)
 {
     pcb->estado = READY_SUSPENDED;
@@ -986,14 +1020,24 @@ t_pcb* buscar_pcb_por_pid(uint32_t pid) {
     pthread_mutex_unlock(&mutex_blocked);
 
     pthread_mutex_lock(&mutex_ready);
+    t_pcb* encontrado_en_ready = NULL;
     for (int i = 0; i < cantidad_colas; i++) {
-        // queue no tiene iterador directo; usamos list interno si aplica
-        // simplificamos: buscamos solo en blocked y exec que es donde
-        // puede estar el dueño de un mutex
+        t_list* temp = list_create();
+        while (!queue_is_empty(colas_prioridad[i])) {
+            t_pcb* actual = queue_pop(colas_prioridad[i]);
+            list_add(temp, actual);
+            if (encontrado_en_ready == NULL && actual->pid == pid) {
+                encontrado_en_ready = actual;
+            }
+        }
+        for (int j = 0; j < list_size(temp); j++) {
+            queue_push(colas_prioridad[i], list_get(temp, j));
+        }
+        list_destroy(temp);
     }
     pthread_mutex_unlock(&mutex_ready);
 
-    return NULL;
+    return encontrado_en_ready;
 }
 
 // Aplica herencia de prioridad: si el solicitante tiene mayor prioridad
@@ -1197,10 +1241,28 @@ pcb->pid);
                 sem_post(&sem_cpu_libre);
                 break;
 
-            case MOTIVO_INTERRUPTED:
-                pasar_a_ready(pcb);
+            case MOTIVO_INTERRUPTED: {
+                int por_compactacion = 0;
+
+                pthread_mutex_lock(&mutex_pids_compactacion);
+                for (int i = 0; i < list_size(pids_desalojados_por_compactacion); i++) {
+                    uint32_t* p = list_get(pids_desalojados_por_compactacion, i);
+                    if (*p == pcb->pid) {
+                        por_compactacion = 1;
+                        free(list_remove(pids_desalojados_por_compactacion, i));
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mutex_pids_compactacion);
+
+                if (por_compactacion) {
+                    pasar_a_ready_al_frente(pcb);
+                } else {
+                    pasar_a_ready(pcb);
+                }
                 sem_post(&sem_cpu_libre);
                 break;
+            }
 
             case MOTIVO_MUTEX_CREATE: {
                 t_solicitud_mutex sol;
@@ -1372,11 +1434,32 @@ sol.nombre);
                 log_info(logger, "[INIT_PROC] PID %u crea proceso '%s' con prioridad %d",
                          pcb->pid, sol.path, sol.prioridad);
 
+                // La validacion de rango solo tiene sentido en CMN, donde
+                // la prioridad determina en que cola se planifica. En
+                // FIFO/RR hay una unica cola logica (cantidad_colas == 1)
+                // y la prioridad del INIT_PROC no es significativa: se
+                // acepta el proceso igual y se planifica en la cola 0.
+                if (algoritmo_global == ALGO_CMN &&
+                    (sol.prioridad < 0 || sol.prioridad >= cantidad_colas)) {
+                    log_error(logger,
+                        "[INIT_PROC] Prioridad %d fuera de rango [0,%d) - proceso '%s' NO planificado",
+                        sol.prioridad, cantidad_colas, sol.path);
+
+                    pthread_mutex_lock(&cpu->mutex);
+                    cpu->exec_actual = pcb;
+                    pthread_mutex_unlock(&cpu->mutex);
+
+                    int32_t ok = 0;
+                    send(cpu->fd_cpu, &ok, sizeof(int32_t), 0);
+                    send(cpu->fd_cpu, &pcb->pid, sizeof(uint32_t), 0);
+                    break;
+                }
+
                 static uint32_t proximo_pid_global = 100;
                 uint32_t nuevo_pid = proximo_pid_global++;
 
                 t_pcb* hijo = crear_pcb(nuevo_pid, sol.path);
-                hijo->prioridad = sol.prioridad;
+                hijo->prioridad = (algoritmo_global == ALGO_CMN) ? sol.prioridad : 0;
 
                 pthread_mutex_lock(&mutex_new);
                 queue_push(cola_new, hijo);
@@ -1767,8 +1850,16 @@ void* escuchar_eventos_memory(void* arg) {
         pthread_mutex_lock(&cpu->mutex);
         if (cpu->exec_actual != NULL && cpu->exec_actual->pid != pid_solicitante) {
             pendientes++;
+            uint32_t pid_desalojado = cpu->exec_actual->pid;
             pthread_mutex_unlock(&cpu->mutex);
-            enviar_interrupcion(cpu->exec_actual->pid);
+
+            uint32_t* pid_heap = malloc(sizeof(uint32_t));
+            *pid_heap = pid_desalojado;
+            pthread_mutex_lock(&mutex_pids_compactacion);
+            list_add(pids_desalojados_por_compactacion, pid_heap);
+            pthread_mutex_unlock(&mutex_pids_compactacion);
+
+            enviar_interrupcion(pid_desalojado);
         } else {
             pthread_mutex_unlock(&cpu->mutex);
         }

@@ -392,14 +392,20 @@ int ejecutar(t_cpu* cpu, t_instruccion inst,
         if (reg != NULL) {
             if (size == sizeof(uint8_t)) {
                 *(uint8_t*)reg = (uint8_t)atoi(inst.op2);
-                if (strcmp(inst.opcode, "SET") == 0) {
-    log_info(logger, "CPU: despues de SET %s = %u\n",
-           inst.op1,
-           *(uint8_t*)reg);
-}
+                log_info(logger, "CPU: despues de SET %s = %u\n",
+                       inst.op1,
+                       *(uint8_t*)reg);
             } else {
                 *(uint32_t*)reg = (uint32_t)atoi(inst.op2);
             }
+        }
+
+        // El enunciado pide omitir el incremento automatico de PC si la
+        // instruccion lo modifico. Reutilizamos el contrato de "salto"
+        // (return 1) que ya usa JNZ: ciclo_cpu no incrementa PC cuando
+        // ejecutar() devuelve 1.
+        if (strcmp(inst.op1, "PC") == 0) {
+            return 1;
         }
 
         return 0;
