@@ -1184,6 +1184,8 @@ void* escuchar_cpu(void* arg) {
                   (solicitud.tipo == IO_TIPO_STDIN)  ? "STDIN"  :
                      (solicitud.tipo == IO_TIPO_SLEEP)  ? "SLEEP"  :
                                               "STDOUT";
+                    log_info(logger, "## (%u) - Solicitó syscall: %s", pcb->pid, nombre_syscall_io);
+                    
                 char* buffer_stdout = NULL;
                 if (solicitud.tipo == IO_TIPO_STDOUT && solicitud.tamanio_datos > 0) {
                     buffer_stdout = malloc(solicitud.tamanio_datos);

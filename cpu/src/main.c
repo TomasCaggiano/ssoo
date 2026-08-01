@@ -115,6 +115,7 @@ void* escuchar_interrupciones(void* arg) {
         estado_interrupcion.pid_objetivo = msg.pid;
         pthread_mutex_unlock(&estado_interrupcion.mutex);
 
+        log_info(logger, "## Interrupción recibida");
         log_info(logger,"##Interrupcion recibida para PID %u",msg.pid);
     }
 
@@ -283,9 +284,13 @@ int escribir_memoria_cpu(uint32_t direccion_fisica, void* datos, uint32_t tamani
             return estado;
         }
 
+         log_info(logger, "PID: %u - Accion: ESCRIBIR - Direccion Fisica: %u - Valor: %s",
+         pid, direccion_actual, /* representación del valor escrito */);
+        
         direccion_actual += cantidad;
         offset += cantidad;
         pendientes -= cantidad;
+        
     }
 
     return 0;
@@ -328,7 +333,8 @@ int leer_memoria_cpu(uint32_t direccion_fisica, void* destino, uint32_t tamanio)
             cantidad,
             MSG_WAITALL
         );
-
+        log_info(logger, "PID: %u - Accion: LEER - Direccion Fisica: %u - Valor: %s",
+         pid, direccion_actual, /* representación del valor leído */);
         direccion_actual += cantidad;
         offset += cantidad;
         pendientes -= cantidad;
