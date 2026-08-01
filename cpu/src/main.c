@@ -284,9 +284,8 @@ int escribir_memoria_cpu(uint32_t direccion_fisica, void* datos, uint32_t tamani
             return estado;
         }
 
-         log_info(logger, "PID: %u - Accion: ESCRIBIR - Direccion Fisica: %u - Valor: %s",
-         pid, direccion_actual, /* representación del valor escrito */);
-        
+         log_info(logger, "Accion: ESCRIBIR - Direccion Fisica: %u - Tamaño: %u",
+ direccion_actual, cantidad);
         direccion_actual += cantidad;
         offset += cantidad;
         pendientes -= cantidad;
@@ -333,8 +332,8 @@ int leer_memoria_cpu(uint32_t direccion_fisica, void* destino, uint32_t tamanio)
             cantidad,
             MSG_WAITALL
         );
-        log_info(logger, "PID: %u - Accion: LEER - Direccion Fisica: %u - Valor: %s",
-         pid, direccion_actual, /* representación del valor leído */);
+        log_info(logger, "Accion: LEER - Direccion Fisica: %u - Tamaño: %u",
+ direccion_actual, cantidad);
         direccion_actual += cantidad;
         offset += cantidad;
         pendientes -= cantidad;
